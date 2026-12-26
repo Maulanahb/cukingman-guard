@@ -1,0 +1,11 @@
+# Local scan outputs & lockfiles
+doberman-report.json
+doberman-report.sarif
+*.sarif
+doberman.lock.json.tmp
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.tmp
+*.log

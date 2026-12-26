@@ -1,0 +1,22 @@
+{
+  "name": "doberman",
+  "version": "0.1.0",
+  "description": "Zero-dependency pre-install security firewall, 7-agent supply-chain scanner, and SHA-256 tamper-evident lockfile for AI coding agent skills and MCP configs.",
+  "author": {
+    "name": "Maulanahb",
+    "url": "https://github.com/Maulanahb"
+  },
+  "homepage": "https://github.com/Maulanahb/doberman",
+  "repository": "https://github.com/Maulanahb/doberman",
+  "license": "MIT",
+  "keywords": [
+    "doberman",
+    "security",
+    "supply-chain",
+    "agent-skill",
+    "mcp",
+    "sarif",
+    "lockfile",
+    "firewall"
+  ]
+}

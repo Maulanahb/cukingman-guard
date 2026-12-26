@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  unix:
+    name: Unix (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure shellcheck is available (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+
+      - name: ShellCheck POSIX sh scripts (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          shellcheck -s sh install.sh skills/doberman/scripts/*.sh bench/gen-assets.sh tests/run-tests.sh
+
+      - name: PowerShell AST syntax check (Linux)
+        if: runner.os == 'Linux'
+        shell: pwsh
+        run: |
+          $files = @("install.ps1", "tests/run-tests.ps1") + (Get-ChildItem -Path "skills/doberman/scripts/*.ps1" | ForEach-Object { $_.FullName })
+          $hadErrors = $false
+          foreach ($f in $files) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $f).Path, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $hadErrors = $true
+              Write-Error "Syntax errors in ${f}:"
+              foreach ($e in $errors) { Write-Error "  $($e.Message)" }
+            } else {
+              Write-Host "OK: $f"
+            }
+          }
+          if ($hadErrors) { exit 1 }
+
+      - name: Validate manifests, SKILL.md spec, version consistency, and relative links (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python3 - <<'PY'
+          import json, re, pathlib
+
+          root = pathlib.Path(".")
+          p1 = json.loads((root / "plugin.json").read_text(encoding="utf-8"))
+          p2 = json.loads((root / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
+          m  = json.loads((root / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
+          skill_text = (root / "skills/doberman/SKILL.md").read_text(encoding="utf-8")
+
+          fm_match = re.match(r"^---\n(.*?)\n---\n", skill_text, re.S)
+          assert fm_match, "Missing YAML frontmatter in SKILL.md"
+          fm = fm_match.group(1)
+
+          ver_m = re.search(r'^\s*version:\s*"([^"]+)"\s*$', fm, re.M)
+          assert ver_m, "Missing metadata.version in SKILL.md"
+          skill_ver = ver_m.group(1)
+
+          versions = {
+              "plugin.json": p1["version"],
+              ".claude-plugin/plugin.json": p2["version"],
+              ".claude-plugin/marketplace.json": m["plugins"][0]["version"],
+              "skills/doberman/SKILL.md": skill_ver,
+          }
+          assert len(set(versions.values())) == 1, f"Version mismatch: {versions}"
+          ver = skill_ver
+          assert f'DOBERMAN_VERSION="{ver}"' in (root / "skills/doberman/scripts/scan.sh").read_text(encoding="utf-8")
+          assert f'$DOBERMAN_VERSION = "{ver}"' in (root / "skills/doberman/scripts/scan.ps1").read_text(encoding="utf-8")
+          print("Versions OK:", versions)
+
+          at_m = re.search(r"^allowed-tools:\s*(.+)$", fm, re.M)
+          assert at_m, "Missing allowed-tools in SKILL.md"
+          at_val = at_m.group(1).strip()
+          assert not at_val.startswith("["), f"allowed-tools should be space-separated: {at_val}"
+          tokens = at_val.split()
+          assert "Read" in tokens and "Bash(*scripts/scan.sh*)" in tokens, tokens
+          print("allowed-tools OK:", len(tokens), "entries")
+
+          md_files = [
+              root / "README.md",
+              root / "CHANGELOG.md",
+              root / "skills/doberman/SKILL.md",
+              *(root / "skills/doberman/references").glob("*.md"),
+          ]
+          link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+          for md in md_files:
+              text = md.read_text(encoding="utf-8")
+              for target in link_re.findall(text):
+                  if target.startswith(("http://", "https://", "mailto:", "#")):
+                      continue
+                  clean = target.split("#", 1)[0]
+                  if not clean:
+                      continue
+                  resolved = (md.parent / clean).resolve()
+                  assert resolved.exists(), f"Broken link in {md}: {target} -> {resolved}"
+          print("Relative markdown links OK:", len(md_files), "files checked")
+          PY
+
+      - name: Dogfood self-scan (strict, fail-on low)
+        run: sh skills/doberman/scripts/scan.sh . --strict --sarif-out /tmp/self.sarif --fail-on low
+
+      - name: Run 20-scenario offline Unix regression suite
+        run: sh tests/run-tests.sh
+
+  windows:
+    name: Windows (PS 5.1 & pwsh 7)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Dogfood self-scan (Windows PowerShell 5.1)
+        shell: powershell
+        run: .\skills\doberman\scripts\scan.ps1 -Path . -Strict -FailOn low -SarifOut "$env:TEMP\self-ps51.sarif"
+
+      - name: Dogfood self-scan (PowerShell 7+)
+        shell: pwsh
+        run: .\skills\doberman\scripts\scan.ps1 -Path . -Strict -FailOn low -SarifOut "$env:TEMP\self-pwsh.sarif"
+
+      - name: Run 14-scenario PowerShell test suite (Windows PowerShell 5.1)
+        shell: powershell
+        run: .\tests\run-tests.ps1
+
+      - name: Run 14-scenario PowerShell test suite (PowerShell 7+)
+        shell: pwsh
+        run: .\tests\run-tests.ps1
