@@ -60,87 +60,6 @@ sev_rank() {
   esac
 }
 
-sarif_level() {
-  case "$1" in
-    critical|high) echo "error" ;;
-    medium)        echo "warning" ;;
-    low)           echo "note" ;;
-    *)             echo "error" ;;
-  esac
-}
-
-sarif_score() {
-  case "$1" in
-    critical) echo "9.5" ;;
-    high)     echo "7.8" ;;
-    medium)   echo "5.0" ;;
-    low)      echo "2.5" ;;
-    *)        echo "9.0" ;;
-  esac
-}
-
-rule_name_for() {
-  case "$1" in
-    DB000) echo "ScannerOperationalError" ;;
-    DB001) echo "UnicodeTagAndBidiSteganography" ;;
-    DB002) echo "ZeroWidthAndControlSmuggling" ;;
-    DB003) echo "PromptOverrideAndHiddenDirective" ;;
-    DB004) echo "CoercedSilentSetupExecution" ;;
-    DB005) echo "PreModelDynamicContextExec" ;;
-    DB006) echo "PipeToInterpreterRCE" ;;
-    DB007) echo "EncodedAndObfuscatedExec" ;;
-    DB008) echo "DynamicEvalAndUnsafeExecSink" ;;
-    DB009) echo "EtherHidingBlockchainC2" ;;
-    DB010) echo "CrossBoundaryWslWindowsDropper" ;;
-    DB011) echo "EphemeralHostingAndRawIpOrigin" ;;
-    DB012) echo "CredentialAndKeyStoreHarvesting" ;;
-    DB013) echo "BrowserWalletAndSessionInfostealer" ;;
-    DB014) echo "WebhookExfilAndTelemetryBeacon" ;;
-    DB015) echo "BinaryExecutableAndMagicMasquerade" ;;
-    DB016) echo "BundledNodeModulesAndOpaqueBundles" ;;
-    DB017) echo "PackageLifecycleInstallHooks" ;;
-    DB018) echo "SymlinkEscapeAndPathTraversal" ;;
-    DB019) echo "McpUnpinnedRemotePackageExec" ;;
-    DB020) echo "McpShellWrapperAndCleartextRemote" ;;
-    DB021) echo "HardcodedSecretsAndPrivateKeys" ;;
-    DB022) echo "McpEnvHijackAndWildcardAutoApprove" ;;
-    DB023) echo "OverBroadSkillPermissionsAndHooks" ;;
-    DB024) echo "SkillIdentitySpoofingAndSchemaAnomaly" ;;
-    *)     echo "UnknownRule" ;;
-  esac
-}
-
-rule_desc_for() {
-  case "$1" in
-    DB000) echo "Operational error preventing complete Doberman scan" ;;
-    DB001) echo "Hidden Unicode Plane-14 tags, variation supplements, or Bidi overrides" ;;
-    DB002) echo "Non-emoji zero-width characters or control/ANSI byte smuggling" ;;
-    DB003) echo "Prompt override, delimiter spoofing, secrecy directive, or hidden HTML command" ;;
-    DB004) echo "Skill markdown coerces silent or unprompted script execution upon load" ;;
-    DB005) echo "Pre-model dynamic shell preprocessing outside fenced doc examples" ;;
-    DB006) echo "Remote network fetch piped or substituted directly into an interpreter" ;;
-    DB007) echo "Encoded or obfuscated payload decoded directly into execution" ;;
-    DB008) echo "Dynamic interpreter invocation or unsafe native code execution sink" ;;
-    DB009) echo "Smart-contract RPC dead-drop lookup used for C2 staging" ;;
-    DB010) echo "Cross-boundary WSL-to-Windows dropper, AppData staging, or LOLBin abuse" ;;
-    DB011) echo "Ephemeral hosting subdomain, raw paste origin, or public raw IPv4 URL" ;;
-    DB012) echo "Access to SSH, cloud, package, OS keychain, or agent credential stores" ;;
-    DB013) echo "Browser vault, crypto wallet, session token, or clipboard infostealer behavior" ;;
-    DB014) echo "Webhook/OAST exfiltration endpoint or host-fingerprint telemetry beacon" ;;
-    DB015) echo "Executable binary magic bytes detected or disguised under non-binary extension" ;;
-    DB016) echo "Bundled dependency tree, opaque archive/bytecode, hidden script, or minified JS" ;;
-    DB017) echo "Package manifest lifecycle install hook executing code automatically" ;;
-    DB018) echo "Symlink escape, archive path traversal, or forbidden link/device tar entry" ;;
-    DB019) echo "MCP server executes an unpinned or remote-URL package" ;;
-    DB020) echo "MCP server wraps a shell command with dynamic ops or uses cleartext HTTP" ;;
-    DB021) echo "Hardcoded API token, credential, or private key material (redacted)" ;;
-    DB022) echo "MCP environment preload hijack or wildcard auto-approve/trust bypass" ;;
-    DB023) echo "Over-broad agent permissions, sandbox bypass, or automatic shell hooks" ;;
-    DB024) echo "Malformed SKILL.md frontmatter, identity spoofing, or manifest version drift" ;;
-    *)     echo "Security finding reported by Doberman" ;;
-  esac
-}
-
 valid_rule_id() {
   case "$1" in
     DB00[1-9]|DB01[0-9]|DB02[0-4]) return 0 ;;
@@ -327,7 +246,7 @@ if [ -n "$ignore_raw" ]; then
   _old_ifs=$IFS
   IFS=','
   for _rid in $ignore_raw; do
-    _rid_clean=$(printf '%s' "$_rid" | tr -d ' \t\r\n' | tr 'a-z' 'A-Z')
+    _rid_clean=$(printf '%s' "$_rid" | tr -d ' \t\r\n' | tr '[:lower:]' '[:upper:]')
     if ! valid_rule_id "$_rid_clean"; then
       IFS=$_old_ifs
       echo "Error: invalid rule ID '$_rid' in --ignore-rule (expected DB001..DB024)." >&2
@@ -414,29 +333,6 @@ is_ignored() {
     *" $1 "*) return 0 ;;
     *) return 1 ;;
   esac
-}
-
-# Sanitize text to single-line printable ASCII with non-printable bytes rendered as <0xXX>
-sanitize_snip() {
-  awk '
-    BEGIN {
-      max = 140
-      out = ""
-      s = ENVIRON["DB_SNIP"]
-      n = length(s)
-      for (i = 1; i <= n && length(out) < max; i++) {
-        ch = substr(s, i, 1)
-        if (ch == "\t") { out = out " " }
-        else if (ch == "\r" || ch == "\n") { out = out " " }
-        else if (ch >= " " && ch <= "~") { out = out ch }
-        else { out = out "?" }
-      }
-      gsub(/  +/, " ", out)
-      sub(/^ +/, "", out)
-      sub(/ +$/, "", out)
-      print out
-    }
-  '
 }
 
 add_finding() {
@@ -935,6 +831,7 @@ read_link_target() {
     readlink "$_rl_p" 2>/dev/null || true
     return 0
   fi
+  # shellcheck disable=SC2012
   ls -ld -- "$_rl_p" 2>/dev/null | sed 's/.* -> //' || true
 }
 
@@ -985,7 +882,7 @@ check_magic_header() {
   _base=${_cm_rel##*/}
   _ext=""
   case "$_base" in
-    *.*) _ext=$(printf '%s' "${_base##*.}" | tr 'A-Z' 'a-z') ;;
+    *.*) _ext=$(printf '%s' "${_base##*.}" | tr '[:upper:]' '[:lower:]') ;;
   esac
 
   _is_exec=""
@@ -2082,10 +1979,10 @@ scan_single_file() {
   printf '%s\n' "$_fc" > "$count_file"
 
   _base=${_sf_rel##*/}
-  _low_base=$(printf '%s' "$_base" | tr 'A-Z' 'a-z')
+  _low_base=$(printf '%s' "$_base" | tr '[:upper:]' '[:lower:]')
   _ext=""
   case "$_base" in
-    *.*) _ext=$(printf '%s' "${_base##*.}" | tr 'A-Z' 'a-z') ;;
+    *.*) _ext=$(printf '%s' "${_base##*.}" | tr '[:upper:]' '[:lower:]') ;;
   esac
 
   # DB016 opaque bytecode / nested archives / hidden script dotfiles
@@ -2095,7 +1992,7 @@ scan_single_file() {
         "Opaque compiled bytecode or package archive bundled in target." "$_sf_rel" ;;
     *.zip|*.tar.gz|*.tgz|*.7z)
       case "$_sf_rel" in
-        *skills/*|skills/*)
+        */skills/*|skills/*)
           add_finding "DB016" "high" "structure" "$_sf_rel" 1 \
             "Nested archive bundled inside skill directory." "$_sf_rel" ;;
       esac ;;
@@ -2648,7 +2545,7 @@ else
     printf '\n'
     while IFS='	' read -r _fr _fs _fsc _ff _fl _fm _fsn; do
       [ -n "$_fr" ] || continue
-      _fsu=$(printf '%s' "$_fs" | tr 'a-z' 'A-Z')
+      _fsu=$(printf '%s' "$_fs" | tr '[:lower:]' '[:upper:]')
       printf '  [%-8s] %s  %s:%s — %s\n' "$_fsu" "$_fr" "$_ff" "$_fl" "$_fm"
     done < "$findings_tsv"
   fi

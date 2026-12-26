@@ -135,6 +135,7 @@ else
   fi
   base_root=$(CDPATH='' cd -P -- "$home_root" && pwd -P)
   lock_scope="user"
+  # shellcheck disable=SC2088
   root_hint="~/.agents"
   [ -n "$lockfile" ] || lockfile="$base_root/.agents/doberman.lock.json"
 fi
