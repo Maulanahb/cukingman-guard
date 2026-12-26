@@ -135,7 +135,7 @@ function Get-Sha256Hex([string]$filePath) {
   }
 }
 
-function New-HexNonce128 {
+function Get-HexNonce128 {
   $buf = New-Object byte[] 16
   $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
   try { $rng.GetBytes($buf) } finally { $rng.Dispose() }
@@ -166,7 +166,7 @@ function Add-Entry([string]$ag, [string]$kind, [System.IO.FileSystemInfo]$item) 
   }
 }
 
-function Get-DirFiles([string]$ag, [string]$kind, [string]$dir, [int]$depth) {
+function Get-DirFileList([string]$ag, [string]$kind, [string]$dir, [int]$depth) {
   if ($depth -gt 64) {
     [Console]::Error.WriteLine("Error: lockfile traversal exceeded maximum directory depth (64) at $dir.")
     exit 5
@@ -176,7 +176,7 @@ function Get-DirFiles([string]$ag, [string]$kind, [string]$dir, [int]$depth) {
     if (($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
       Add-Entry $ag $kind $it
     } elseif ($it.PSIsContainer) {
-      Get-DirFiles $ag $kind $it.FullName ($depth + 1)
+      Get-DirFileList $ag $kind $it.FullName ($depth + 1)
     } else {
       Add-Entry $ag $kind $it
     }
@@ -193,7 +193,7 @@ function Add-DirTarget([string]$ag, [string]$kind, [string]$relDir) {
   if (($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
     Add-Entry $ag $kind $it
   } else {
-    Get-DirFiles $ag $kind $it.FullName 0
+    Get-DirFileList $ag $kind $it.FullName 0
   }
 }
 
@@ -303,7 +303,7 @@ $sortedIds = @($entriesMap.Keys | Sort-Object)
 $sortedEntries = New-Object System.Collections.Generic.List[object]
 foreach ($id in $sortedIds) { [void]$sortedEntries.Add($entriesMap[$id]) }
 
-function Compare-Entries([object[]]$oldArr, [hashtable]$newMap) {
+function Compare-LockEntryMap([object[]]$oldArr, [hashtable]$newMap) {
   $oldMap = @{}
   foreach ($o in $oldArr) { $oldMap[[string]$o.id] = $o }
   $drift = New-Object System.Collections.Generic.List[object]
@@ -336,7 +336,7 @@ if ($action -eq "verify") {
   }
   $oldDoc = [System.IO.File]::ReadAllText($Lockfile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
   $oldArr = @($oldDoc.entries)
-  $drift = Compare-Entries $oldArr $entriesMap
+  $drift = Compare-LockEntryMap $oldArr $entriesMap
   $passed = ($drift.Count -eq 0)
   $rc = if ($passed) { 0 } else { 1 }
   if ($Json) {
@@ -371,7 +371,7 @@ if ($scanTargets.Count -gt 0) {
   $work = Join-Path ([System.IO.Path]::GetTempPath()) ("doberman-lock-" + [Guid]::NewGuid().ToString("N"))
   New-Item -ItemType Directory -Path $work -Force | Out-Null
   try {
-    $nonce = New-HexNonce128
+    $nonce = Get-HexNonce128
     $mp = Join-Path $work "internal-manifest.tsv"
     $lines = New-Object System.Collections.Generic.List[string]
     [void]$lines.Add("# DOBERMAN-INTERNAL $nonce")
@@ -416,7 +416,7 @@ if ($scanTargets.Count -gt 0) {
 $added = 0; $modified = 0; $removed = 0
 if ($action -eq "update" -and (Test-Path -LiteralPath $Lockfile -PathType Leaf)) {
   $oldDoc = [System.IO.File]::ReadAllText($Lockfile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
-  $drift = Compare-Entries @($oldDoc.entries) $entriesMap
+  $drift = Compare-LockEntryMap @($oldDoc.entries) $entriesMap
   foreach ($d in $drift) {
     if ($d.status -eq "ADDED") { $added++ }
     elseif ($d.status -eq "MISSING") { $removed++ }

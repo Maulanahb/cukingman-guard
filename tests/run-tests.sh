@@ -158,7 +158,11 @@ bak_cnt=$(find "$h3/.agents/skills" -maxdepth 1 -name 'doberman.bak.*' | wc -l |
 assert_eq "S3 install --backup creates doberman.bak.*" "$bak_cnt" "1"
 # --force overwrites cleanly
 sh "$install_sh" --home-root "$h3" --target agents --force >/dev/null
-[ -f "$h3/.agents/skills/doberman/SKILL.md" ] && ok "S3 install --force succeeds" || fail "S3 install --force" "missing"
+if [ -f "$h3/.agents/skills/doberman/SKILL.md" ]; then
+  ok "S3 install --force succeeds"
+else
+  fail "S3 install --force" "missing"
+fi
 # Symlink refusal on install & uninstall (exit 6)
 h3s="$work/home3sym"; ext3="$work/ext3"
 mkdir -p "$h3s/.agents/skills" "$ext3"
@@ -171,10 +175,18 @@ sh "$install_sh" --home-root "$h3s" --target agents --uninstall >/dev/null 2>&1 
 assert_eq "S3 uninstall refuses symlink target (exit 6)" "$rc3_su" "6"
 # Project install + idempotent uninstall
 sh "$install_sh" --project "$p3" --target all >/dev/null
-[ -f "$p3/.agents/skills/doberman/SKILL.md" ] && [ -f "$p3/.claude/skills/doberman/SKILL.md" ] && ok "S3 install.sh --project" || fail "S3 install.sh --project" "missing project installs"
+if [ -f "$p3/.agents/skills/doberman/SKILL.md" ] && [ -f "$p3/.claude/skills/doberman/SKILL.md" ]; then
+  ok "S3 install.sh --project"
+else
+  fail "S3 install.sh --project" "missing project installs"
+fi
 sh "$install_sh" --home-root "$h3" --target all --uninstall >/dev/null
 sh "$install_sh" --home-root "$h3" --target all --uninstall >/dev/null
-[ ! -d "$h3/.claude-fcc/skills/doberman" ] && [ ! -d "$h3/.agents/skills/doberman" ] && ok "S3 install.sh --uninstall idempotent" || fail "S3 install.sh --uninstall" "leftovers found"
+if [ ! -d "$h3/.claude-fcc/skills/doberman" ] && [ ! -d "$h3/.agents/skills/doberman" ]; then
+  ok "S3 install.sh --uninstall idempotent"
+else
+  fail "S3 install.sh --uninstall" "leftovers found"
+fi
 
 # ---------------------------------------------------------------------------
 # S4: Self-dogfooding & Bloodhound-mirror clean baseline
@@ -472,7 +484,11 @@ printf 'echo hi\n' > "$s16/foo=bar.sh"
 printf '# dash\n' > "$s16/-leading-dash.md"
 rc16=$(run_scan_json "$work/s16.json" "$s16")
 assert_eq "S16 hostile filenames exit 0" "$rc16" "0"
-[ ! -e "$repo_dir/pwned_marker" ] && [ ! -e "$s16/pwned_marker" ] && ok "S16 zero command injection" || fail "S16 command injection" "pwned_marker created!"
+if [ ! -e "$repo_dir/pwned_marker" ] && [ ! -e "$s16/pwned_marker" ]; then
+  ok "S16 zero command injection"
+else
+  fail "S16 command injection" "pwned_marker created!"
+fi
 
 # ---------------------------------------------------------------------------
 # S17: Pre-extraction --archive Tar-Slip & archive symlink defense

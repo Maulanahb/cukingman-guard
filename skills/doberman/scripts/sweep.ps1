@@ -73,7 +73,7 @@ function Get-SkillCount([string]$dir) {
   return @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue | Where-Object { $_.PSIsContainer -or (($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) }).Count
 }
 
-function New-HexNonce128 {
+function Get-HexNonce128 {
   $buf = New-Object byte[] 16
   $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
   try { $rng.GetBytes($buf) } finally { $rng.Dispose() }
@@ -93,7 +93,7 @@ try {
     @("antigravity", "claude", "claude-fcc", "codex", "cursor", "opencode", "agents")
   } else { @($Agent) }
 
-  function Register-SweepTarget([string]$ag, [string]$kind, [string]$fullPath) {
+  function Add-SweepTarget([string]$ag, [string]$kind, [string]$fullPath) {
     $key = $fullPath.ToLowerInvariant()
     if (-not $targetMap.Contains($key)) {
       $targetMap[$key] = @{ Agents = New-Object System.Collections.Generic.List[string]; Kind = $kind; Path = $fullPath }
@@ -189,7 +189,7 @@ try {
       $full = Join-Path $baseRoot ($d -replace '/', '\')
       if (Test-Path -LiteralPath $full) {
         $pres = 1
-        Register-SweepTarget $ag "skills-dir" $full
+        Add-SweepTarget $ag "skills-dir" $full
         if ($skillCountDirs -contains $d) { $skills += Get-SkillCount $full }
       }
     }
@@ -197,20 +197,20 @@ try {
       $full = Join-Path $baseRoot ($mf -replace '/', '\')
       if (Test-Path -LiteralPath $full) {
         $pres = 1; $mcps++
-        Register-SweepTarget $ag "mcp-config" $full
+        Add-SweepTarget $ag "mcp-config" $full
       }
     }
     foreach ($df in $files) {
       $full = Join-Path $baseRoot ($df -replace '/', '\')
       if (Test-Path -LiteralPath $full) {
         $pres = 1
-        Register-SweepTarget $ag "agent-doc" $full
+        Add-SweepTarget $ag "agent-doc" $full
       }
     }
     [void]$summary.Add("AGENT`t$ag`t$pres`t$skills`t$mcps`t0")
   }
 
-  $nonce = New-HexNonce128
+  $nonce = Get-HexNonce128
   $mfLines = New-Object System.Collections.Generic.List[string]
   [void]$mfLines.Add("# DOBERMAN-INTERNAL $nonce")
   [void]$mfLines.Add("MODE`tsweep")

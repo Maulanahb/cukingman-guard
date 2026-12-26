@@ -179,7 +179,10 @@ manifest_file="$work/internal-manifest.tsv"
 count_skills_in_dir() {
   _cd=$1
   _cc=0
-  [ -d "$_cd" ] && [ ! -L "$_cd" ] || { echo 0; return 0; }
+  if [ ! -d "$_cd" ] || [ -L "$_cd" ]; then
+    echo 0
+    return 0
+  fi
   for _e in "$_cd"/*; do
     [ -e "$_e" ] || [ -L "$_e" ] || continue
     if [ -d "$_e" ] || [ -L "$_e" ]; then
