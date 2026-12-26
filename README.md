@@ -1,14 +1,14 @@
-# Doberman by Maulanahb
+# Cukingman Guard by Maulanahb
 
 [![CI](https://github.com/Maulanahb/cukingman-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/Maulanahb/cukingman-guard/actions/workflows/ci.yml)
 
 **Zero-dependency pre-install security firewall, 7-agent supply-chain scanner, and SHA-256 tamper-evident lockfile for AI coding agent skills & MCP configs (`POSIX sh` + `PowerShell 5.1/7+`).**
 
-Companion to [Maulanahb/bloodhound](https://github.com/Maulanahb/bloodhound). Built for zero-bootstrap trust: if installing your supply-chain scanner pulls dozens of transitive npm or PyPI packages, you already widened the attack surface you are trying to lock down.
+Companion to [Maulanahb/bloodhound](https://github.com/Maulanahb/bloodhound) (ships the `doberman` agent skill under `skills/doberman/`). Built for zero-bootstrap trust: if installing your supply-chain scanner pulls dozens of transitive npm or PyPI packages, you already widened the attack surface you are trying to lock down.
 
-![Doberman by Maulanahb social preview](./assets/social-preview.png)
+![Cukingman Guard by Maulanahb social preview](./assets/social-preview.png)
 
-## Why Doberman by Maulanahb
+## Why Cukingman Guard
 
 - **0 external runtime dependencies**: pure POSIX `/bin/sh` (`awk`, `sed`, `od`, `tr`, `find`, `tar`, `wc`, `sort`, `grep`, `cp`, `mv`, `rm`, `chmod`, `date`, `mktemp`, `head`, `tail`, `cut`, `sha256sum`/`shasum`/`openssl`) on Linux, macOS, WSL, and minimal containers; native PowerShell 5.1 & `pwsh` 7+ on stock Windows 10/11.
 - **Offline-first & deterministic**: only `--repo` uses network access; no cloud LLM keys, no telemetry, repeatable exit codes, and sorted JSON/SARIF output.
@@ -128,7 +128,7 @@ Operational errors replace stale `--json-out` / `--sarif-out` reports atomically
 
 ## Limitations
 
-- Doberman uses deterministic byte-level and regex/state-machine heuristics, not symbolic execution or dynamic sandboxing.
+- Cukingman Guard (`doberman`) uses deterministic byte-level and regex/state-machine heuristics, not symbolic execution or dynamic sandboxing.
 - False negatives are possible: paraphrased natural-language prompt injections, multi-file runtime logic, heavily obfuscated scripts under 20 KB, or payloads placed inside the unverified middle bytes of text files larger than 2 MiB (`DB016` flags these for manual review) can evade static checks.
 - A `PASS` verdict reduces obvious supply-chain risk and catches known attack patterns, but is **not** a guarantee that an untrusted skill or MCP server is safe.
 - Always inspect findings and source code before running third-party skills with shell or credential access.
