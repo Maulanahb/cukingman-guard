@@ -1,5 +1,5 @@
 #!/bin/sh
-# Doberman v0.1.0 — 7-agent installed ecosystem sweep (POSIX sh).
+# Doberman by Maulanahb v0.1.1 — 7-agent installed ecosystem sweep (POSIX sh).
 set -eu
 
 usage() {
@@ -12,8 +12,8 @@ Options:
   --home-root <dir>    Override home directory (or DOBERMAN_HOME_ROOT env)
   --json               Emit JSON report to stdout
   --sarif              Emit SARIF 2.1.0 report to stdout
-  --json-out <file>    Write JSON report to file
-  --sarif-out <file>   Write SARIF 2.1.0 report to file
+  --json-out <file>    Write JSON report to file (symlink-safe atomic write)
+  --sarif-out <file>   Write SARIF 2.1.0 report to file (symlink-safe atomic write)
   --fail-on <level>    critical | high | medium | low | none (default: high)
   --ignore-rule <ids>  Repeatable or comma-separated rule IDs (DB001..DB024)
   --strict             Default threshold medium + human-doc advisories
@@ -121,7 +121,6 @@ while [ $# -gt 0 ]; do
       [ -n "$_ir" ] || { echo "Error: option '--ignore-rule' requires a value." >&2; exit 2; }
       if [ -z "$ignore_args" ]; then ignore_args=$_ir; else ignore_args="$ignore_args,$_ir"; fi
       shift ;;
-    --strict) strict=1; shift ;;
     --max-files)
       need_val "$#" "${2:-}" "$1"
       max_files=$2
@@ -130,6 +129,7 @@ while [ $# -gt 0 ]; do
       max_files=${1#*=}
       [ -n "$max_files" ] || { echo "Error: option '--max-files' requires a value." >&2; exit 2; }
       shift ;;
+    --strict) strict=1; shift ;;
     -h|--help)
       usage
       exit 0 ;;
@@ -168,20 +168,18 @@ _tmpdir=${TMPDIR:-/tmp}
 _tmpdir=${_tmpdir%/}
 work=$(mktemp -d "$_tmpdir/doberman-sweep.XXXXXX")
 umask "$_old_umask"
-trap 'rm -rf "$work"' EXIT INT TERM HUP
+trap 'rm -rf -- "$work"' EXIT INT TERM HUP
 
-multi_file="$work/targets.tsv"
+raw_targets="$work/targets_raw.tsv"
 summary_file="$work/agents.tsv"
-: > "$multi_file"
+manifest_file="$work/internal-manifest.tsv"
+: > "$raw_targets"
 : > "$summary_file"
 
 count_skills_in_dir() {
   _cd=$1
   _cc=0
-  if [ ! -d "$_cd" ] || [ -L "$_cd" ]; then
-    echo 0
-    return 0
-  fi
+  [ -d "$_cd" ] && [ ! -L "$_cd" ] || { echo 0; return 0; }
   for _e in "$_cd"/*; do
     [ -e "$_e" ] || [ -L "$_e" ] || continue
     if [ -d "$_e" ] || [ -L "$_e" ]; then
@@ -196,7 +194,7 @@ record_dir_target() {
   _rk=$2
   _rp=$3
   if [ -d "$_rp" ] || [ -L "$_rp" ]; then
-    printf '%s\t%s\t%s\t%s\n' "$_ra" "$_rk" "$base_root" "$_rp" >> "$multi_file"
+    printf '%s\t%s\t%s\t%s\n' "$_ra" "$_rk" "$base_root" "$_rp" >> "$raw_targets"
     return 0
   fi
   return 1
@@ -207,7 +205,7 @@ record_file_target() {
   _rk=$2
   _rp=$3
   if [ -f "$_rp" ] || [ -L "$_rp" ]; then
-    printf '%s\t%s\t%s\t%s\n' "$_ra" "$_rk" "$base_root" "$_rp" >> "$multi_file"
+    printf '%s\t%s\t%s\t%s\n' "$_ra" "$_rk" "$base_root" "$_rp" >> "$raw_targets"
     return 0
   fi
   return 1
@@ -369,19 +367,58 @@ else
   discover_agent "$agent"
 fi
 
+# Generate 128-bit random nonce and write authenticated 0600 internal manifest
+nonce=$(od -An -tx1 -N 16 /dev/urandom 2>/dev/null | tr -d ' \t\r\n')
+if [ "${#nonce}" -ne 32 ]; then
+  echo "Error: failed to generate internal manifest nonce." >&2
+  exit 3
+fi
+
+(
+  set -C
+  umask 077
+  {
+    printf '# DOBERMAN-INTERNAL %s\n' "$nonce"
+    printf 'MODE\tsweep\n'
+    printf 'BASE\t%s\n' "$base_root"
+    printf 'EMIT_TSV\t\n'
+    awk -F'\t' '{ printf "AGENT\t%s\n", $0 }' < "$summary_file"
+    # Deduplicate shared paths (e.g., .claude/ shared by claude + claude-fcc) and merge owning agents CSV
+    awk -F'\t' '
+      NF >= 4 {
+        ag = $1; kind = $2; base = $3; path = $4
+        if (!(path in seen)) {
+          seen[path] = 1
+          ord[++n] = path
+          p_kind[path] = kind
+          p_base[path] = base
+          p_agents[path] = ag
+        } else {
+          if (index("," p_agents[path] ",", "," ag ",") == 0) {
+            p_agents[path] = p_agents[path] "," ag
+          }
+        }
+      }
+      END {
+        for (i = 1; i <= n; i++) {
+          p = ord[i]
+          printf "TARGET\t%s\t%s\t%s\t%s\n", p_agents[p], p_kind[p], p_base[p], p
+        }
+      }
+    ' < "$raw_targets"
+  } > "$manifest_file"
+)
+chmod 600 "$manifest_file" 2>/dev/null || true
+
 # Build positional args safely for scan.sh
-set --
+set -- --internal-manifest "$manifest_file" --internal-token "$nonce"
 [ "$emit_json" -eq 1 ] && set -- "$@" --json
 [ "$emit_sarif" -eq 1 ] && set -- "$@" --sarif
 [ -n "$json_out" ] && set -- "$@" --json-out "$json_out"
 [ -n "$sarif_out" ] && set -- "$@" --sarif-out "$sarif_out"
 [ -n "$fail_on" ] && set -- "$@" --fail-on "$fail_on"
 [ -n "$ignore_args" ] && set -- "$@" --ignore-rule "$ignore_args"
-[ "$strict" -eq 1 ] && set -- "$@" --strict
 [ -n "$max_files" ] && set -- "$@" --max-files "$max_files"
+[ "$strict" -eq 1 ] && set -- "$@" --strict
 
-DOBERMAN_MODE="sweep" \
-DOBERMAN_BASE_ROOT="$base_root" \
-DOBERMAN_MULTI_FILE="$multi_file" \
-DOBERMAN_AGENT_SUMMARY_FILE="$summary_file" \
 sh "$scan_sh" "$@"

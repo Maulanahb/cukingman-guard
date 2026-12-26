@@ -1,10 +1,22 @@
 #!/bin/sh
-# Universal zero-dependency installer for Doberman (Linux/macOS/WSL).
-# Usage: ./install.sh [--target all|antigravity|claude|claude-fcc|codex|cursor|opencode|agents] [--project [<dir>]] [--home-root <dir>] [--uninstall]
+# Universal zero-dependency installer for Doberman by Maulanahb v0.1.1 (Linux/macOS/WSL).
+# Usage: ./install.sh [--target all|antigravity|claude|claude-fcc|codex|cursor|opencode|agents]
+#                     [--project [<dir>]] [--home-root <dir>] [--force|--backup] [--uninstall]
 set -eu
 
 usage() {
-  echo "Usage: ./install.sh [--target all|antigravity|claude|claude-fcc|codex|cursor|opencode|agents] [--project [<dir>]] [--home-root <dir>] [--uninstall]"
+  cat <<'EOF'
+Usage: ./install.sh [--target all|antigravity|claude|claude-fcc|codex|cursor|opencode|agents] [--project [<dir>]] [--home-root <dir>] [--force|--backup] [--uninstall]
+
+Options:
+  --target <name>     Agent target (default: all)
+  --project [<dir>]   Install into project-local .agents + .claude (or selected agent)
+  --home-root <dir>   Override home directory (or DOBERMAN_HOME_ROOT env)
+  --force             Overwrite existing installation atomically via staging dir
+  --backup            Move existing installation to doberman.bak.<YYYYMMDDHHMMSS> before installing
+  --uninstall         Remove installation (refuses symlinks with exit 6)
+  -h, --help          Show this help and exit 0
+EOF
 }
 
 need_arg() {
@@ -26,6 +38,8 @@ project=0
 project_dir=""
 home_root=${DOBERMAN_HOME_ROOT:-${HOME:-}}
 uninstall=0
+force=0
+backup=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -72,6 +86,8 @@ while [ $# -gt 0 ]; do
         exit 2
       fi
       shift ;;
+    --force) force=1; shift ;;
+    --backup) backup=1; shift ;;
     --uninstall) uninstall=1; shift ;;
     -h|--help)
       usage
@@ -91,6 +107,11 @@ done
 if [ $# -gt 0 ]; then
   echo "Error: unexpected argument '$1'" >&2
   usage >&2
+  exit 2
+fi
+
+if [ "$force" -eq 1 ] && [ "$backup" -eq 1 ]; then
+  echo "Error: --force and --backup are mutually exclusive." >&2
   exit 2
 fi
 
@@ -114,42 +135,110 @@ if [ "$project" -eq 1 ]; then
     echo "Error: project directory not found: $project_dir" >&2
     exit 3
   fi
-  project_dir=$(CDPATH='' cd -- "$project_dir" && pwd)
+  project_dir=$(CDPATH='' cd -P -- "$project_dir" && pwd -P)
+  base_anchor=$project_dir
+else
+  base_anchor=$home_root
 fi
+
+# Check every relative path component from base_anchor down to destination — refuse ANY symlink (exit 6)
+check_no_symlinks_under_root() {
+  _cn_rel=$1
+  _cn_acc=$base_anchor
+  _old_ifs=$IFS
+  IFS='/'
+  for _seg in $_cn_rel; do
+    [ -n "$_seg" ] || continue
+    _cn_acc="$_cn_acc/$_seg"
+    if [ -L "$_cn_acc" ]; then
+      IFS=$_old_ifs
+      echo "Error: refusing symlink path component: $_cn_acc" >&2
+      exit 6
+    fi
+  done
+  IFS=$_old_ifs
+}
 
 apply_target() {
   _label=$1
-  _dest=$2
+  _rel_dest=$2
   _root_check=$3
-  if [ "$project" -eq 0 ] && [ "$target" = "all" ] && [ "$_label" != "agents" ] && [ ! -d "$_root_check" ]; then
+  _dest="$base_anchor/$_rel_dest"
+
+  if [ "$project" -eq 0 ] && [ "$target" = "all" ] && [ "$_label" != "agents" ] && [ ! -d "$_root_check" ] && [ ! -L "$_root_check" ]; then
     return 0
   fi
+
+  check_no_symlinks_under_root "$_rel_dest"
+
   if [ "$uninstall" -eq 1 ]; then
-    if [ -d "$_dest" ]; then
+    if [ -e "$_dest" ]; then
       rm -rf -- "$_dest"
       echo "Removed [$_label]: $_dest"
     fi
-  else
-    mkdir -p -- "$(dirname -- "$_dest")"
-    rm -rf -- "$_dest"
-    cp -R "$src" "$_dest"
-    chmod +x "$_dest/scripts/"*.sh 2>/dev/null || true
-    echo "Installed [$_label]: $_dest"
+    return 0
   fi
+
+  _parent=$(dirname -- "$_dest")
+  if [ -e "$_dest" ]; then
+    if [ "$backup" -eq 1 ]; then
+      _ts=$(date +%Y%m%d%H%M%S)
+      _bak="$_parent/doberman.bak.$_ts"
+      if [ -e "$_bak" ] || [ -L "$_bak" ]; then
+        _bak="$_parent/doberman.bak.$_ts.$$"
+      fi
+      if [ -L "$_bak" ]; then
+        echo "Error: backup destination is a symlink: $_bak" >&2
+        exit 6
+      fi
+      mv -- "$_dest" "$_bak"
+      echo "Backed up [$_label]: $_bak"
+    elif [ "$force" -ne 1 ]; then
+      echo "Error: destination already exists: $_dest (pass --force to overwrite or --backup to preserve)." >&2
+      exit 6
+    fi
+  fi
+
+  mkdir -p -- "$_parent"
+  check_no_symlinks_under_root "$_rel_dest"
+  _rand=$(od -An -tx1 -N 6 /dev/urandom 2>/dev/null | tr -d ' \t\r\n')
+  [ -n "$_rand" ] || _rand="$$"
+  _stage="$_parent/.doberman.tmp.$_rand"
+  _old="$_parent/.doberman.old.$_rand"
+  rm -rf -- "$_stage"
+  if ! cp -R "$src" "$_stage"; then
+    rm -rf -- "$_stage"
+    echo "Error: failed to stage install into $_stage" >&2
+    exit 6
+  fi
+  chmod +x "$_stage/scripts/"*.sh 2>/dev/null || true
+
+  if [ -e "$_dest" ]; then
+    mv -- "$_dest" "$_old"
+  fi
+  if mv -- "$_stage" "$_dest"; then
+    [ -e "$_old" ] && rm -rf -- "$_old"
+  else
+    [ -e "$_old" ] && mv -- "$_old" "$_dest"
+    rm -rf -- "$_stage"
+    echo "Error: failed to finalize install at $_dest" >&2
+    exit 6
+  fi
+  echo "Installed [$_label]: $_dest"
 }
 
 if [ "$project" -eq 1 ]; then
   case "$target" in
     all)
-      apply_target project-agents "$project_dir/.agents/skills/doberman" "$project_dir"
-      apply_target project-claude "$project_dir/.claude/skills/doberman" "$project_dir"
+      apply_target project-agents ".agents/skills/doberman" "$project_dir"
+      apply_target project-claude ".claude/skills/doberman" "$project_dir"
       ;;
-    antigravity) apply_target project-antigravity "$project_dir/.gemini/skills/doberman" "$project_dir" ;;
-    claude|claude-fcc) apply_target project-claude "$project_dir/.claude/skills/doberman" "$project_dir" ;;
-    codex)       apply_target project-codex "$project_dir/.codex/skills/doberman" "$project_dir" ;;
-    cursor)      apply_target project-cursor "$project_dir/.cursor/skills/doberman" "$project_dir" ;;
-    opencode)    apply_target project-opencode "$project_dir/.opencode/skills/doberman" "$project_dir" ;;
-    agents)      apply_target project-agents "$project_dir/.agents/skills/doberman" "$project_dir" ;;
+    antigravity)       apply_target project-antigravity ".gemini/skills/doberman" "$project_dir" ;;
+    claude|claude-fcc) apply_target project-claude ".claude/skills/doberman" "$project_dir" ;;
+    codex)             apply_target project-codex ".codex/skills/doberman" "$project_dir" ;;
+    cursor)            apply_target project-cursor ".cursor/skills/doberman" "$project_dir" ;;
+    opencode)          apply_target project-opencode ".opencode/skills/doberman" "$project_dir" ;;
+    agents)            apply_target project-agents ".agents/skills/doberman" "$project_dir" ;;
     *) echo "Invalid target: $target" >&2; usage >&2; exit 2 ;;
   esac
   exit 0
@@ -157,20 +246,20 @@ fi
 
 case "$target" in
   all)
-    apply_target antigravity "$home_root/.gemini/config/skills/doberman" "$home_root/.gemini/config"
-    apply_target claude      "$home_root/.claude/skills/doberman"        "$home_root/.claude"
-    apply_target claude-fcc  "$home_root/.claude-fcc/skills/doberman"    "$home_root/.claude-fcc"
-    apply_target codex       "$home_root/.codex/skills/doberman"         "$home_root/.codex"
-    apply_target cursor      "$home_root/.cursor/skills/doberman"        "$home_root/.cursor"
-    apply_target opencode    "$home_root/.config/opencode/skills/doberman" "$home_root/.config/opencode"
-    apply_target agents      "$home_root/.agents/skills/doberman"        "$home_root/.agents"
+    apply_target antigravity ".gemini/config/skills/doberman" "$home_root/.gemini/config"
+    apply_target claude      ".claude/skills/doberman"        "$home_root/.claude"
+    apply_target claude-fcc  ".claude-fcc/skills/doberman"    "$home_root/.claude-fcc"
+    apply_target codex       ".codex/skills/doberman"         "$home_root/.codex"
+    apply_target cursor      ".cursor/skills/doberman"        "$home_root/.cursor"
+    apply_target opencode    ".config/opencode/skills/doberman" "$home_root/.config/opencode"
+    apply_target agents      ".agents/skills/doberman"        "$home_root/.agents"
     ;;
-  antigravity) apply_target antigravity "$home_root/.gemini/config/skills/doberman" "$home_root/.gemini/config" ;;
-  claude)      apply_target claude      "$home_root/.claude/skills/doberman"        "$home_root/.claude" ;;
-  claude-fcc)  apply_target claude-fcc  "$home_root/.claude-fcc/skills/doberman"    "$home_root/.claude-fcc" ;;
-  codex)       apply_target codex       "$home_root/.codex/skills/doberman"         "$home_root/.codex" ;;
-  cursor)      apply_target cursor      "$home_root/.cursor/skills/doberman"        "$home_root/.cursor" ;;
-  opencode)    apply_target opencode    "$home_root/.config/opencode/skills/doberman" "$home_root/.config/opencode" ;;
-  agents)      apply_target agents      "$home_root/.agents/skills/doberman"        "$home_root/.agents" ;;
+  antigravity) apply_target antigravity ".gemini/config/skills/doberman" "$home_root/.gemini/config" ;;
+  claude)      apply_target claude      ".claude/skills/doberman"        "$home_root/.claude" ;;
+  claude-fcc)  apply_target claude-fcc  ".claude-fcc/skills/doberman"    "$home_root/.claude-fcc" ;;
+  codex)       apply_target codex       ".codex/skills/doberman"         "$home_root/.codex" ;;
+  cursor)      apply_target cursor      ".cursor/skills/doberman"        "$home_root/.cursor" ;;
+  opencode)    apply_target opencode    ".config/opencode/skills/doberman" "$home_root/.config/opencode" ;;
+  agents)      apply_target agents      ".agents/skills/doberman"        "$home_root/.agents" ;;
   *) echo "Invalid target: $target" >&2; usage >&2; exit 2 ;;
 esac

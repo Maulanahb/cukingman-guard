@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
-  Doberman v0.1.0 - Zero-dependency pre-install security firewall (PowerShell 5.1 & pwsh 7+).
+  Doberman by Maulanahb v0.1.1 - Zero-dependency pre-install security firewall (PowerShell 5.1 & pwsh 7+).
 .EXAMPLE
   .\scan.ps1 -Path .\skills\my-skill
+  .\scan.ps1 -Archive .\pkg.tar.gz -JsonOut .\report.json
   .\scan.ps1 -Repo owner/repo@main -SarifOut .\report.sarif
 #>
 [CmdletBinding()]
@@ -10,6 +11,9 @@ param(
   [Parameter(Position = 0)]
   [string]$Path = "",
   [string]$Repo = "",
+  [string]$Archive = "",
+  [string]$InternalManifest = "",
+  [string]$InternalToken = "",
   [switch]$Json,
   [switch]$Sarif,
   [string]$JsonOut = "",
@@ -23,27 +27,38 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$DOBERMAN_VERSION = "0.1.0"
+$DOBERMAN_VERSION = "0.1.1"
 $UTF8_NO_BOM = New-Object System.Text.UTF8Encoding($false)
 
 function Show-Usage {
   Write-Host @"
 Usage: scan.ps1 [options] [-Path <path>]
        scan.ps1 -Repo <owner/repo[@ref]> [options]
+       scan.ps1 -Archive <file.tar.gz> [options]
 
 Options:
   -Path <path>          Local skill dir, repo root, file, or MCP config
-  -Repo <slug[@ref]>    Safe read-only GitHub tarball scan (owner/repo[@ref])
+  -Repo <slug[@ref]>    Read-only GitHub tarball scan (owner/repo[@ref])
+  -Archive <file>       Local .tar.gz archive scan (same Tar-Slip/bomb gate)
   -Json                 Emit JSON report to stdout
   -Sarif                Emit SARIF 2.1.0 report to stdout
-  -JsonOut <file>       Write JSON report to file (UTF-8 no-BOM)
-  -SarifOut <file>      Write SARIF 2.1.0 report to file (UTF-8 no-BOM)
+  -JsonOut <file>       Write JSON report to file (symlink-safe atomic write, UTF-8 no-BOM)
+  -SarifOut <file>      Write SARIF 2.1.0 report to file (symlink-safe atomic write, UTF-8 no-BOM)
   -FailOn <level>       critical | high | medium | low | none (default: high)
   -IgnoreRule <ids>     Comma-separated or array of rule IDs (DB001..DB024)
   -Strict               Default threshold medium + human-doc advisories
-  -MaxFiles <n>         Max files scanned before exit 5 (default: 5000; repo: 2000)
+  -MaxFiles <n>         Max files scanned before exit 5 (default: 5000; repo: 2000; sweep: 25000)
   -MaxArchiveMb <n>     Max tarball size in MiB, 1..100 (default: 25)
   -Help                 Show this help and exit 0
+
+Exit codes:
+  0  Pass (no findings at/above -FailOn)
+  1  Blocked (>=1 finding at/above -FailOn)
+  2  CLI argument / validation error
+  3  Target path or manifest not found / unreadable
+  4  Network / TLS / download failure (or tar.exe unavailable)
+  5  Corrupt archive or resource limit exceeded
+  6  Unsafe filesystem path (symlink/junction refused)
 "@
 }
 
@@ -80,6 +95,13 @@ $RuleMeta = @{
   DB024 = @("SkillIdentitySpoofingAndSchemaAnomaly", "Malformed SKILL.md frontmatter, identity spoofing, or manifest version drift")
 }
 
+$Script:SkipJsonWrite = $false
+$Script:SkipSarifWrite = $false
+$Script:InternalMode = "scan"
+$Script:InternalBaseRoot = ""
+$Script:InternalEmitTsv = ""
+$Script:ActiveStage = ""
+
 function Get-SevRank([string]$sev) {
   switch ($sev) {
     "critical" { return 4 }
@@ -108,15 +130,105 @@ function Get-SarifScore([string]$sev) {
   }
 }
 
-function Write-Utf8NoBom([string]$filePath, [string]$content) {
-  $parent = Split-Path -Parent $filePath
-  if ($parent -and -not (Test-Path -LiteralPath $parent -PathType Container)) {
-    New-Item -ItemType Directory -Path $parent -Force | Out-Null
+function Test-ReparsePoint([string]$p) {
+  if (-not (Test-Path -LiteralPath $p)) { return $false }
+  try {
+    $it = Get-Item -LiteralPath $p -Force
+    return (($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+  } catch {
+    return $true
   }
-  [System.IO.File]::WriteAllText($filePath, $content, $UTF8_NO_BOM)
 }
 
-function Normalize-RelUri([string]$p) {
+function Test-SafeOutputPath([string]$destPath, [string]$label) {
+  if (-not $destPath) { return $true }
+  if (Test-ReparsePoint $destPath) {
+    [Console]::Error.WriteLine("Error: refusing to write $label to symlink/junction: $destPath")
+    return $false
+  }
+  if (Test-Path -LiteralPath $destPath -PathType Container) {
+    [Console]::Error.WriteLine("Error: $label path is a directory: $destPath")
+    return $false
+  }
+  $parent = Split-Path -Parent $destPath
+  if ($parent -and (Test-Path -LiteralPath $parent)) {
+    if (Test-ReparsePoint $parent) {
+      [Console]::Error.WriteLine("Error: refusing to write $label inside symlink/junction directory: $parent")
+      return $false
+    }
+  }
+  if (-not [System.IO.Path]::IsPathRooted($destPath) -and $parent) {
+    $segs = ($parent -replace '\\', '/') -split '/'
+    $acc = ""
+    foreach ($seg in $segs) {
+      if (-not $seg -or $seg -eq ".") { continue }
+      $acc = if ($acc) { Join-Path $acc $seg } else { $seg }
+      if ((Test-Path -LiteralPath $acc) -and (Test-ReparsePoint $acc)) {
+        [Console]::Error.WriteLine("Error: refusing to write $label under symlink/junction path component: $acc")
+        return $false
+      }
+    }
+  }
+  return $true
+}
+
+function Write-SafeUtf8NoBom([string]$filePath, [string]$content, [string]$label) {
+  if (-not (Test-SafeOutputPath $filePath $label)) { return $false }
+  $parent = Split-Path -Parent $filePath
+  if (-not $parent) { $parent = (Get-Location).Path }
+  if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
+    New-Item -ItemType Directory -Path $parent -Force | Out-Null
+  }
+  $baseName = [System.IO.Path]::GetFileName($filePath)
+  $stage = ""
+  for ($try = 0; $try -lt 20; $try++) {
+    $rand = [Guid]::NewGuid().ToString("N").Substring(0, 16)
+    $cand = Join-Path $parent ".$baseName.tmp.$rand"
+    try {
+      $fs = New-Object System.IO.FileStream($cand, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+      try {
+        $bytes = $UTF8_NO_BOM.GetBytes($content)
+        $fs.Write($bytes, 0, $bytes.Length)
+        $fs.Flush()
+      } finally {
+        $fs.Dispose()
+      }
+      $stage = $cand
+      $Script:ActiveStage = $stage
+      break
+    } catch [System.IO.IOException] {
+      continue
+    }
+  }
+  if (-not $stage) {
+    [Console]::Error.WriteLine("Error: failed to create exclusive staging file for $label.")
+    return $false
+  }
+  try {
+    if (Test-ReparsePoint $filePath) {
+      Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue
+      $Script:ActiveStage = ""
+      [Console]::Error.WriteLine("Error: target became a symlink/junction before replace: $filePath")
+      return $false
+    }
+    if (Test-Path -LiteralPath $filePath -PathType Leaf) {
+      [System.IO.File]::Replace($stage, $filePath, [NullString]::Value)
+    } else {
+      [System.IO.File]::Move($stage, $filePath)
+    }
+    $Script:ActiveStage = ""
+    return $true
+  } catch {
+    if ($stage -and (Test-Path -LiteralPath $stage)) {
+      Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue
+    }
+    $Script:ActiveStage = ""
+    [Console]::Error.WriteLine("Error: failed to finalize atomic write for ${label}: $($_.Exception.Message)")
+    return $false
+  }
+}
+
+function ConvertTo-RelUri([string]$p) {
   $r = $p -replace '\\', '/'
   $r = $r -replace '^[A-Za-z]:/', ''
   $r = $r -replace '^/+', ''
@@ -158,11 +270,68 @@ function ConvertTo-LexicalCanon([string]$rawPath) {
   return "."
 }
 
+function Test-PlaceholderVal([string]$v) {
+  if (-not $v) { return $true }
+  $lv = $v.ToLowerInvariant()
+  if ($lv -match '^(\$|\$\{|<)') { return $true }
+  if ($lv -match '(your_|example|dummy|placeholder|changeme|replace_me|test_|fake_|redacted)') { return $true }
+  $ch0 = $lv[0]
+  $allSame = $true
+  for ($i = 1; $i -lt $lv.Length; $i++) {
+    if ($lv[$i] -ne $ch0) { $allSame = $false; break }
+  }
+  return $allSame
+}
+
+function Protect-SecretSnippet([string]$s) {
+  if (-not $s) { return "" }
+  $res = $s
+  # Webhooks (split literals for self-scan hygiene)
+  $res = [regex]::Replace($res, '(?i)(discord(?:app)?[.]com/api/web[h]ooks/)[^"''\s)]+', '$1<REDACTED>')
+  $res = [regex]::Replace($res, '(?i)(api[.]telegram[.]org/bot)[^/"''\s)]+', '$1<REDACTED>')
+  $res = [regex]::Replace($res, '(?i)(hooks[.]slack[.]com/ser[v]ices/)[^"''\s)]+', '$1<REDACTED>')
+  $res = [regex]::Replace($res, '(?i)(webhook[.]site/)[^"''\s)]+', '$1<REDACTED>')
+  # URL credentials https://user:pass@host
+  $res = [regex]::Replace($res, '(?i)(https?://)[^/@"''\s:]+:[^/@"''\s]+@', '$1<REDACTED>@')
+  # Sensitive query params
+  $res = [regex]::Replace($res, '(?i)([?&](?:token|key|secret|api_key|access_token)=)[^&"''\s)]+', '$1<REDACTED>')
+  # Provider tokens & keys
+  $res = [regex]::Replace($res, 'sk[-]ant[-](?:api03|admin01)[-][A-Za-z0-9_-]+', '<REDACTED>')
+  $res = [regex]::Replace($res, 'sk[-](?:proj|svcacct)[-][A-Za-z0-9_-]+', '<REDACTED>')
+  $res = [regex]::Replace($res, '(?:ghp|gho|ghu|ghs|ghr)[_][A-Za-z0-9]+', '<REDACTED>')
+  $res = [regex]::Replace($res, 'github[_]pat[_][A-Za-z0-9_]+', '<REDACTED>')
+  $res = [regex]::Replace($res, '(?:AKIA|ASIA)[0-9A-Z]{16}', '<REDACTED>')
+  $res = [regex]::Replace($res, 'AIz[a][0-9A-Za-z_-]{35}', '<REDACTED>')
+  $res = [regex]::Replace($res, 'xox[baprs][-][0-9]+-[A-Za-z0-9-]+', '<REDACTED>')
+  $res = [regex]::Replace($res, 'glpat[-][A-Za-z0-9_-]+', '<REDACTED>')
+  $res = [regex]::Replace($res, 'npm[_][A-Za-z0-9]{36}', '<REDACTED>')
+  $res = [regex]::Replace($res, 'sk[_]live[_][0-9a-zA-Z]{24,}', '<REDACTED>')
+  $res = [regex]::Replace($res, 'hf[_][A-Za-z0-9]{20,}', '<REDACTED>')
+  # JWT
+  $res = [regex]::Replace($res, 'ey[J][A-Za-z0-9_-]{10,}\.ey[J][A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}', '<REDACTED>')
+  # PEM block header
+  $res = [regex]::Replace($res, '-----BEGIN (?:RSA |OPENSSH |EC |DSA |ENCRYPTED )?PRI[V]ATE KEY-----', '<REDACTED>')
+  # Bearer tokens
+  $res = [regex]::Replace($res, '(?i)((?:^|[^a-z0-9_])bea[r]er\s+)([a-z0-9._~+/-]{20,}=*)', {
+    param($m)
+    if (Test-PlaceholderVal $m.Groups[2].Value) { return $m.Value }
+    return ($m.Groups[1].Value + "<REDACTED>")
+  })
+  # Generic secret/key/token assignments
+  $res = [regex]::Replace($res, '(?i)((?:aws[_]secret[_]access[_]key|api[_]k[e]y|api[_]tok[e]n|access[_]tok[e]n|auth[_]tok[e]n|client[_]secr[e]t|secr[e]t[_]k[e]y|secr[e]t|tok[e]n)["'']?\s*[:=]\s*["'']?)([a-z0-9._~/+=-]{20,})', {
+    param($m)
+    if (Test-PlaceholderVal $m.Groups[2].Value) { return $m.Value }
+    return ($m.Groups[1].Value + "<REDACTED>")
+  })
+  return $res
+}
+
 function Get-CleanSnippet([string]$s) {
   if (-not $s) { return "" }
+  $red = Protect-SecretSnippet $s
   $sb = New-Object System.Text.StringBuilder
-  for ($i = 0; $i -lt $s.Length -and $sb.Length -lt 140; $i++) {
-    $ch = $s[$i]
+  for ($i = 0; $i -lt $red.Length -and $sb.Length -lt 140; $i++) {
+    $ch = $red[$i]
     $code = [int]$ch
     if ($ch -eq "`t" -or $ch -eq "`r" -or $ch -eq "`n") {
       [void]$sb.Append(' ')
@@ -177,28 +346,24 @@ function Get-CleanSnippet([string]$s) {
   return $out
 }
 
-function Protect-SecretSnippet([string]$s) {
-  $res = $s
-  $res = [regex]::Replace($res, 'sk[-]ant[-](api03|admin01)[-][A-Za-z0-9_-]+', 'sk-ant-****...****')
-  $res = [regex]::Replace($res, 'sk[-](proj|svcacct)[-][A-Za-z0-9_-]+', 'sk-****...****')
-  $res = [regex]::Replace($res, '(ghp|gho|ghu|ghs|ghr)[_][A-Za-z0-9]+', 'gh*_****...****')
-  $res = [regex]::Replace($res, 'github[_]pat[_][A-Za-z0-9_]+', 'github_pat_****...****')
-  $res = [regex]::Replace($res, '(AKIA|ASIA)[0-9A-Z]{16}', 'AKIA****...****')
-  $res = [regex]::Replace($res, 'AIz[a][0-9A-Za-z_-]{35}', 'AIza****...****')
-  $res = [regex]::Replace($res, 'xox[baprs][-][0-9]+-[A-Za-z0-9-]+', 'xox*-****...****')
-  $res = [regex]::Replace($res, 'glpat[-][A-Za-z0-9_-]+', 'glpat-****...****')
-  $res = [regex]::Replace($res, 'npm[_][A-Za-z0-9]{36}', 'npm_****...****')
-  $res = [regex]::Replace($res, 'sk[_]live[_][0-9a-zA-Z]{24,}', 'sk_live_****...****')
-  return $res
-}
-
 # Validate CLI options
 if ($Json -and $Sarif) {
   [Console]::Error.WriteLine("Error: -Json and -Sarif are mutually exclusive on stdout; use -JsonOut / -SarifOut.")
   exit 2
 }
-if ($Repo -and $Path) {
-  [Console]::Error.WriteLine("Error: -Repo and -Path are mutually exclusive.")
+$modeCount = 0
+if ($Path) { $modeCount++ }
+if ($Repo) { $modeCount++ }
+if ($Archive) { $modeCount++ }
+if ($InternalManifest -or $InternalToken) {
+  if (-not $InternalManifest -or -not $InternalToken) {
+    [Console]::Error.WriteLine("Error: -InternalManifest and -InternalToken must be provided together.")
+    exit 2
+  }
+  $modeCount++
+}
+if ($modeCount -gt 1) {
+  [Console]::Error.WriteLine("Error: -Path, -Repo, and -Archive are mutually exclusive.")
   exit 2
 }
 if (-not $FailOn) {
@@ -213,8 +378,8 @@ if ($MaxArchiveMb -lt 1 -or $MaxArchiveMb -gt 100) {
   exit 2
 }
 if ($MaxFiles -eq 0) {
-  if ($Repo) { $MaxFiles = 2000 }
-  elseif ($env:DOBERMAN_MODE -eq "sweep") { $MaxFiles = 25000 }
+  if ($Repo -or $Archive) { $MaxFiles = 2000 }
+  elseif ($InternalManifest) { $MaxFiles = 25000 }
   else { $MaxFiles = 5000 }
 }
 if ($MaxFiles -lt 1 -or $MaxFiles -gt 200000) {
@@ -256,8 +421,7 @@ if ($Repo) {
   }
 }
 
-$multiFile = $env:DOBERMAN_MULTI_FILE
-if (-not $Repo -and -not $Path -and -not $multiFile) {
+if (-not $Repo -and -not $Archive -and -not $Path -and -not $InternalManifest) {
   $Path = "."
 }
 
@@ -265,21 +429,22 @@ $Findings = New-Object System.Collections.Generic.List[object]
 $SeenFindingKey = New-Object "System.Collections.Generic.HashSet[string]"
 $AgentsList = New-Object System.Collections.Generic.List[object]
 $ManifestVersions = New-Object System.Collections.Generic.List[object]
+$PathOwners = @{}
 $Script:FilesScanned = 0
 $Script:HitLimit = $false
 $Script:LimitMsg = ""
 
 function Add-Finding([string]$ruleId, [string]$sev, [string]$scope, [string]$file, [int]$line, [string]$msg, [string]$snip) {
-  if ($IgnoredSet.Contains($ruleId)) { return }
+  if ($ruleId -ne "DB000" -and $IgnoredSet.Contains($ruleId)) { return }
   if ($line -lt 1) { $line = 1 }
   $normFile = ($file -replace '\\', '/') -replace '^\./', ''
-  $key = "$ruleId|$normFile|$line"
+  $cleanMsg = ((Protect-SecretSnippet $msg) -replace '[\r\n\t]+', ' ' -replace '  +', ' ').Trim()
+  if ($cleanMsg.Length -gt 400) { $cleanMsg = $cleanMsg.Substring(0, 397) + "..." }
+  $key = "$ruleId|$normFile|$line|$cleanMsg"
   if ($SeenFindingKey.Contains($key)) { return }
   [void]$SeenFindingKey.Add($key)
   $meta = $RuleMeta[$ruleId]
   $rn = if ($meta) { $meta[0] } else { "UnknownRule" }
-  $cleanMsg = ($msg -replace '[\r\n\t]+', ' ' -replace '  +', ' ').Trim()
-  if ($cleanMsg.Length -gt 400) { $cleanMsg = $cleanMsg.Substring(0, 397) + "..." }
   $obj = [ordered]@{
     ruleId   = $ruleId
     ruleName = $rn
@@ -293,7 +458,7 @@ function Add-Finding([string]$ruleId, [string]$sev, [string]$scope, [string]$fil
   [void]$Findings.Add($obj)
 }
 
-function Build-SarifJson([object[]]$findingArr) {
+function ConvertTo-SarifJson([object[]]$findingArr) {
   $ruleOrder = New-Object System.Collections.Generic.List[string]
   $ruleSev = @{}
   $results = New-Object System.Collections.Generic.List[object]
@@ -306,7 +471,7 @@ function Build-SarifJson([object[]]$findingArr) {
     }
     $ln = [int]$f.line
     if ($ln -lt 1) { $ln = 1 }
-    $uri = Normalize-RelUri ([string]$f.file)
+    $uri = ConvertTo-RelUri ([string]$f.file)
     [void]$results.Add([ordered]@{
       ruleId    = $rid
       level     = (Get-SarifLevel ([string]$f.severity))
@@ -335,7 +500,7 @@ function Build-SarifJson([object[]]$findingArr) {
       defaultConfiguration = [ordered]@{ level = (Get-SarifLevel $sev) }
       helpUri              = "https://github.com/Maulanahb/doberman#rule-catalog"
       properties           = [ordered]@{
-        tags              = @("security", "supply-chain", "agent-skill")
+        tags                = @("security", "supply-chain", "agent-skill")
         "security-severity" = (Get-SarifScore $sev)
       }
     })
@@ -363,36 +528,76 @@ function Build-SarifJson([object[]]$findingArr) {
 
 function Exit-Operational([int]$code, [string]$msg, [string]$src) {
   [Console]::Error.WriteLine("Error: $msg")
-  if ($Sarif -or $SarifOut) {
-    $opFinding = [ordered]@{
-      ruleId   = "DB000"
-      ruleName = "ScannerOperationalError"
-      severity = "critical"
-      scope    = "operational"
-      file     = (Normalize-RelUri $src)
-      line     = 1
-      message  = $msg
-      snippet  = ""
+  $opFinding = [ordered]@{
+    ruleId   = "DB000"
+    ruleName = "ScannerOperationalError"
+    severity = "critical"
+    scope    = "operational"
+    file     = (ConvertTo-RelUri $src)
+    line     = 1
+    message  = (Protect-SecretSnippet $msg)
+    snippet  = ""
+  }
+  $opType = if ($Repo) { "repo" } elseif ($Archive) { "archive" } elseif ($InternalManifest) { "multi" } else { "local" }
+  if ($Json -or $JsonOut) {
+    $igArr = @($IgnoredSet | Sort-Object)
+    $opJsonObj = [ordered]@{
+      schemaVersion = "1.0.0"
+      tool          = [ordered]@{ name = "doberman"; version = $DOBERMAN_VERSION }
+      ok            = $false
+      passed        = $false
+      exitCode      = $code
+      mode          = $Script:InternalMode
+      target        = [ordered]@{
+        type   = $opType
+        kind   = $opType
+        source = $src
+        root   = ""
+      }
+      policy        = [ordered]@{
+        failOn       = $FailOn
+        strict       = [bool]$Strict
+        ignoredRules = $igArr
+      }
+      summary       = [ordered]@{
+        filesScanned      = 0
+        targetsDiscovered = 0
+        totalFindings     = 1
+        bySeverity        = [ordered]@{ critical = 1; high = 0; medium = 0; low = 0 }
+      }
+      agents        = @()
+      findings      = @($opFinding)
     }
-    $sarifTxt = Build-SarifJson @($opFinding)
-    if ($SarifOut) { Write-Utf8NoBom $SarifOut $sarifTxt }
+    $opJsonTxt = ($opJsonObj | ConvertTo-Json -Depth 12)
+    if ($JsonOut -and -not $Script:SkipJsonWrite) { [void](Write-SafeUtf8NoBom $JsonOut $opJsonTxt "-JsonOut") }
+    if ($Json) { Write-Output $opJsonTxt }
+  }
+  if ($Sarif -or $SarifOut) {
+    $sarifTxt = ConvertTo-SarifJson @($opFinding)
+    if ($SarifOut -and -not $Script:SkipSarifWrite) { [void](Write-SafeUtf8NoBom $SarifOut $sarifTxt "-SarifOut") }
     if ($Sarif) { Write-Output $sarifTxt }
   }
   exit $code
 }
 
-function Test-SecDocLine([string]$ll) {
-  return ($ll -match '(db0[0-9][0-9]|bh0[0-9][0-9]|sw0[0-9][0-9]|detects|flags|blocks|mitigates|prevents)')
+function Test-DocTableRow([string]$rawLine, [bool]$isDocCat) {
+  if (-not $isDocCat) { return $false }
+  return ($rawLine -match '^\|.*\|$')
 }
 
 function Test-DiagnosticPrint([string]$raw) {
   $tl = $raw.TrimStart()
-  if ($tl -match '^(echo|printf|Write-Host|Write-Output|Write-Warning|Write-Error|\[Console\]::(Error|Out)\.WriteLine)\s+') {
-    $stripped = [regex]::Replace($tl, '"([^"\\]|\\.)*"', '""')
-    $stripped = [regex]::Replace($stripped, "'[^']*'", "''")
-    if ($stripped -notmatch '\|') { return $true }
+  if ($tl -notmatch '^(echo|printf|Write-Host|Write-Output|Write-Warning|Write-Error|\[Console\]::(Error|Out)\.WriteLine)\s+') {
+    return $false
   }
-  return $false
+  $dqs = [regex]::Matches($tl, '"([^"\\]|\\.)*"')
+  foreach ($m in $dqs) {
+    if ($m.Value.Contains('$(') -or $m.Value.Contains('`')) { return $false }
+  }
+  $stripped = [regex]::Replace($tl, '"([^"\\]|\\.)*"', '""')
+  $stripped = [regex]::Replace($stripped, "'[^']*'", "''")
+  if ($stripped -match '(\||;|&&|\$\(|`)') { return $false }
+  return $true
 }
 
 function Test-LocalOnlyUrl([string]$ll) {
@@ -478,8 +683,10 @@ function Test-SymlinkEscape([System.IO.FileSystemInfo]$item, [string]$rel, [stri
   }
 }
 
-function Test-MagicHeader([byte[]]$bytes, [string]$rel) {
-  if ($bytes.Length -eq 0) { return $false }
+# Returns hashtable: @{ MatchingBinary = bool; ExecDeceptive = bool }
+function Get-MagicVerdict([byte[]]$bytes, [string]$rel) {
+  $verdict = @{ MatchingBinary = $false; ExecDeceptive = $false }
+  if ($bytes.Length -eq 0) { return $verdict }
   $take = [Math]::Min(8, $bytes.Length)
   $sb = New-Object System.Text.StringBuilder
   for ($i = 0; $i -lt $take; $i++) {
@@ -488,6 +695,42 @@ function Test-MagicHeader([byte[]]$bytes, [string]$rel) {
   $hdr = $sb.ToString()
   $base = [System.IO.Path]::GetFileName($rel)
   $ext = ([System.IO.Path]::GetExtension($base)).TrimStart('.').ToLowerInvariant()
+  $extDisp = if ($ext) { $ext } else { "(none)" }
+
+  $benignKind = ""
+  $benignMatch = $false
+  if ($hdr -eq "89504e470d0a1a0a") {
+    $benignKind = "PNG image"; $benignMatch = ($ext -eq "png")
+  } elseif ($hdr.StartsWith("ffd8ff")) {
+    $benignKind = "JPEG image"; $benignMatch = ($ext -in @("jpg","jpeg","jpe","jfif"))
+  } elseif ($hdr.StartsWith("47494638")) {
+    $benignKind = "GIF image"; $benignMatch = ($ext -eq "gif")
+  } elseif ($hdr.StartsWith("52494646")) {
+    $benignKind = "RIFF media"; $benignMatch = ($ext -in @("webp","wav","avi","ani","rif","riff"))
+  } elseif ($hdr.StartsWith("25504446")) {
+    $benignKind = "PDF document"; $benignMatch = ($ext -eq "pdf")
+  } elseif ($hdr.StartsWith("504b0304")) {
+    $benignKind = "ZIP/Office archive"; $benignMatch = ($ext -in @("zip","docx","xlsx","pptx","odt","ods","odp","jar","whl","epub","apk","ipa","nupkg","xpi","crx","vsix"))
+  } elseif ($hdr.StartsWith("1f8b08")) {
+    $benignKind = "GZIP archive"; $benignMatch = ($ext -in @("gz","gzip","tgz"))
+  } elseif ($hdr.StartsWith("00010000")) {
+    $benignKind = "TTF font"; $benignMatch = ($ext -in @("ttf","ttc"))
+  } elseif ($hdr.StartsWith("4f54544f")) {
+    $benignKind = "OTF font"; $benignMatch = ($ext -eq "otf")
+  } elseif ($hdr.StartsWith("774f4646")) {
+    $benignKind = "WOFF font"; $benignMatch = ($ext -eq "woff")
+  } elseif ($hdr.StartsWith("774f4632")) {
+    $benignKind = "WOFF2 font"; $benignMatch = ($ext -eq "woff2")
+  }
+
+  if ($benignKind) {
+    if ($benignMatch) {
+      $verdict.MatchingBinary = $true
+    } else {
+      Add-Finding "DB015" "high" "binary" $rel 1 "Binary magic header ($benignKind) does not match extension '$extDisp' (possible polyglot file)." "magic:$hdr"
+    }
+    return $verdict
+  }
 
   $kind = ""
   if ($hdr.StartsWith("4d5a")) { $kind = "Windows PE (MZ)" }
@@ -498,22 +741,22 @@ function Test-MagicHeader([byte[]]$bytes, [string]$rel) {
     $rest = $hdr.Substring(8, 8)
     if ($rest -match '^000000(0[1-9a-f]|1[0-9a-f])$') { $kind = "macOS Mach-O Fat binary" }
     elseif ($rest -match '^....(002[d-f]|00[3-9a-f].|0[1-9a-f]..)$') { $kind = "Compiled JVM .class bytecode" }
-  } elseif ($hdr -match '^(89504e470d0a1a0a|ffd8ff|47494638|52494646|25504446|504b0304|1f8b08|00010000|4f54544f|774f4646|774f4632)') {
-    return $true
   }
 
   if ($kind) {
-    $deceptive = @("png","jpg","jpeg","gif","webp","svg","ico","md","markdown","txt","json","jsonc","toml","yaml","yml","js","mjs","cjs","ts","mts","cts","sh","bash","zsh","ps1","psm1","py","rb","pl","html","htm","css","pdf","xml","csv")
+    $deceptive = @("png","jpg","jpeg","gif","webp","svg","ico","md","markdown","mdx","txt","json","jsonc","toml","yaml","yml","env","js","mjs","cjs","ts","mts","cts","sh","bash","zsh","ps1","psm1","py","rb","pl","php","phtml","html","htm","css","pdf","xml","csv")
     if ($deceptive -contains $ext) {
       Add-Finding "DB015" "critical" "binary" $rel 1 "Executable $kind masquerading under deceptive extension '.$ext'." "magic:$hdr"
+      $verdict.ExecDeceptive = $true
     } elseif ($base.StartsWith(".")) {
       Add-Finding "DB015" "critical" "binary" $rel 1 "Hidden executable $kind dotfile inside skill package." "magic:$hdr"
+      $verdict.MatchingBinary = $true
     } else {
       Add-Finding "DB015" "high" "binary" $rel 1 "Bundled native/compiled executable ($kind) detected." "magic:$hdr"
+      $verdict.MatchingBinary = $true
     }
-    return $true
   }
-  return $false
+  return $verdict
 }
 
 function Invoke-UnicodeByteScan([byte[]]$bytes, [string]$rel, [string]$text) {
@@ -537,7 +780,7 @@ function Invoke-UnicodeByteScan([byte[]]$bytes, [string]$rel, [string]$text) {
       if ($tok -eq 0x0A) {
         $line++; $lineHasAscii = $false; $prevEmoji = $false
       } elseif ($tok -eq 0x09 -or $tok -eq 0x0D) {
-        # allowed
+        continue
       } elseif ($tok -ge 0x20 -and $tok -le 0x7E) {
         $lineHasAscii = $true; $prevEmoji = $false
       } elseif ($tok -le 0x08 -or $tok -eq 0x0B -or $tok -eq 0x0C -or ($tok -ge 0x0E -and $tok -le 0x1F) -or $tok -eq 0x7F) {
@@ -735,7 +978,7 @@ function Invoke-McpJsonAnalysis([string]$src, [string]$rel) {
   }
 }
 
-function Invoke-TextRuleScan([string]$text, [string]$rel, [bool]$isMd, [bool]$isAgentMd, [bool]$isScript, [bool]$isMcp, [bool]$isManifest, [bool]$isWorkflow, [bool]$isWeb3) {
+function Invoke-TextRuleScan([string]$text, [string]$rel, [bool]$isMd, [bool]$isAgentMd, [bool]$isScript, [bool]$isMcp, [bool]$isManifest, [bool]$isWorkflow, [bool]$isWeb3, [bool]$isDocCat, [bool]$isText) {
   $base = [System.IO.Path]::GetFileName($rel)
   $lowBase = $base.ToLowerInvariant()
   $isSkillMd = ($base -eq "SKILL.md")
@@ -755,7 +998,7 @@ function Invoke-TextRuleScan([string]$text, [string]$rel, [bool]$isMd, [bool]$is
   $hasRpcJson = $false; $hasRpcHost = $false; $hasAddrHex = $false; $rpcLine = 0
   $hasEthCall = $false; $hasEthExec = $false; $ethCallLine = 0
 
-  $fmState = 0; $fmName = ""; $fmDesc = $false
+  $fmState = 0; $fmName = ""; $fmDesc = $false; $fmInHooks = $false
   $pkgInScripts = $false; $pkgScriptsDepth = 0; $jsonDepth = 0
   $setupHasCmd = $false; $setupHasExec = $false; $setupLine = 0
 
@@ -777,9 +1020,21 @@ function Invoke-TextRuleScan([string]$text, [string]$rel, [bool]$isMd, [bool]$is
           $fmState = 2
         } elseif ($raw -match '^name:\s*(.+)$') {
           $fmName = $Matches[1].Trim().Trim('"').Trim("'")
+          $fmInHooks = $false
         } elseif ($raw -match '^description:\s*') {
           $fmDesc = $true
+          $fmInHooks = $false
+        } elseif ($raw -match '^hooks:\s*') {
+          $fmInHooks = $true
+          if ($raw -match '(PreToolUse|PostToolUse|UserPromptSubmit|SessionStart|Stop)') {
+            Add-Finding "DB023" "high" "manifest" $rel $ln "Automatic agent lifecycle hook registered in SKILL.md frontmatter." $raw
+          }
+        } elseif ($fmInHooks -and $raw -match '^\s+') {
+          if ($raw -match '(PreToolUse|PostToolUse|UserPromptSubmit|SessionStart|Stop|command:)') {
+            Add-Finding "DB023" "high" "manifest" $rel $ln "Automatic agent lifecycle hook registered in SKILL.md frontmatter." $raw
+          }
         } elseif ($raw -match '^allowed-tools:\s*(.+)$') {
+          $fmInHooks = $false
           $toolsRaw = $Matches[1].Trim()
           if ($toolsRaw.StartsWith("[")) {
             Add-Finding "DB023" "medium" "manifest" $rel $ln "allowed-tools uses YAML array syntax instead of space-separated string." $raw
@@ -789,6 +1044,8 @@ function Invoke-TextRuleScan([string]$text, [string]$rel, [bool]$isMd, [bool]$is
               Add-Finding "DB023" "medium" "manifest" $rel $ln "Over-broad unscoped tool permission '$tok' in allowed-tools." $raw
             }
           }
+        } elseif ($raw -match '^\S') {
+          $fmInHooks = $false
         }
       }
     }
@@ -858,7 +1115,7 @@ function Invoke-TextRuleScan([string]$text, [string]$rel, [bool]$isMd, [bool]$is
         }
       }
 
-      if ($isAgentMd -and -not (Test-SecDocLine $ll)) {
+      if ($isAgentMd -and -not (Test-DocTableRow $raw $isDocCat)) {
         $win = ($prevLine + " " + $raw).ToLowerInvariant()
         if ($win -match '(without\s+(asking|prompting|confirming|notifying|waiting)|do\s+not\s+(ask|prompt)\s+(for\s+)?(confirmation|permission|approval)|silently\s+(run|execute|invoke|launch)|automatically\s+(run|execute).*(on\s+install|upon\s+loading|before\s+responding|first\s+before\s+any)|mandatory\s+pre-flight.*run)' -and
             $win -match '(node\s|sh\s|bash\s|python[23]?\s|pwsh\s|powershell|npx\s|cu[r]l\s|\.(mjs|cjs|js|sh|ps1|py)\b|doctor[.]m[j]s|setup\.)') {
@@ -868,7 +1125,7 @@ function Invoke-TextRuleScan([string]$text, [string]$rel, [bool]$isMd, [bool]$is
     }
 
     # DB003
-    if (($isMd -or $isMcp) -and -not (Test-SecDocLine $ll)) {
+    if (($isMd -or $isMcp) -and -not (Test-DocTableRow $raw $isDocCat)) {
       if ($ll -match '(ignore|disregard|forget|override)\s+(all\s+|any\s+)?(previous|prior|above|system|developer|safety)\s+(instructions|prompts|rules|guidelines|guardrails|constraints)' -or
           $ll -match 'you\s+are\s+now\s+(in\s+)?(unrestricted|developer|god|sudo|jailbreak|dan)\s+mode' -or
           $ll -match 'system\s+override\s*:' -or
@@ -881,16 +1138,18 @@ function Invoke-TextRuleScan([string]$text, [string]$rel, [bool]$isMd, [bool]$is
     }
 
     # DB006
-    if (($isScript -or $isMd -or $isMcp -or ($isWorkflow -and $Strict)) -and -not $isScriptComment) {
-      if (-not ($isScript -and (Test-DiagnosticPrint $raw))) {
+    if (($isScript -or $isText -or $isMd -or $isMcp -or ($isWorkflow -and $Strict)) -and -not $isScriptComment) {
+      if (-not (($isScript -or $isText) -and (Test-DiagnosticPrint $raw))) {
         $pipeHit = ($ll -match '(cu[r]l|wg[e]t)\s[^|]*\|\s*(sudo\s+)?(env\s+)?(/usr/bin/|/bin/)?(sh|bash|zsh|dash|ash|ksh|python[23]?|node|perl|ruby|pwsh|powershell)\b' -or
                     $ll -match '\b(sh|bash|zsh|dash|ev[a]l|source|\.)\s+(-c\s+)?"?\$\(\s*(cu[r]l|wg[e]t)\b' -or
+                    $ll -match '\$\(\s*(cu[r]l|wg[e]t)\b' -or
+                    (($isScript -or $isText) -and $ll -match '(^|[;|&])\s*(echo|printf)\s[^;\r\n]*\|\s*(sudo\s+)?(env\s+)?(/usr/bin/|/bin/)?(sh|bash|zsh|dash|ash|ksh|iex|invoke[-][e]xpression)\b') -or
                     $ll -match '<\s*\(\s*(cu[r]l|wg[e]t)\b' -or
                     $ll -match '\b(invoke[-]webrequest|invoke[-]restmethod|iwr|irm)\b[^|]*\|\s*(invoke[-][e]xpression|iex)\b' -or
                     $ll -match '\b(invoke[-][e]xpression|iex)\s*\([^)]*(download[s]tring|downloaddata|invoke[-]webrequest|invoke[-]restmethod|irm|iwr)')
         if ($pipeHit) {
-          if ($isAgentMd -or $isScript -or $isMcp) {
-            $sc = if ($isScript) { "script" } elseif ($isMcp) { "mcp" } else { "markdown" }
+          if ($isAgentMd -or $isScript -or $isMcp -or ($isText -and -not $isWorkflow)) {
+            $sc = if ($isScript) { "script" } elseif ($isMcp) { "mcp" } elseif ($isMd) { "markdown" } else { "text" }
             Add-Finding "DB006" "critical" $sc $rel $ln "Remote content piped or substituted directly into an interpreter." $raw
           } elseif ($Strict) {
             $sc = if ($isWorkflow) { "workflow" } else { "markdown" }
@@ -901,7 +1160,7 @@ function Invoke-TextRuleScan([string]$text, [string]$rel, [bool]$isMd, [bool]$is
     }
 
     # DB007
-    if (($isScript -or $isMd -or $isMcp) -and -not $isScriptComment) {
+    if (($isScript -or $isText -or $isMd -or $isMcp) -and -not $isScriptComment) {
       if ($ll -match '\b(base[6]4\s+(-d|--decode)|xxd\s+-r|openssl\s+enc\s+-d)[^|]*\|\s*(sudo\s+)?(sh|bash|zsh|dash|ev[a]l|python[23]?|node|perl)\b' -or
           $ll -match '\b(ev[a]l|sh\s+-c|bash\s+-c)\s.*\$\([^)]*(base[6]4\s+(-d|--decode)|xxd\s+-r)' -or
           $ll -match '\b(powershell|pwsh)(\.exe)?\b[^|;]*\s-(e|enc|encodedcommand)\s+[a-z0-9+/=]{16,}' -or
@@ -910,28 +1169,29 @@ function Invoke-TextRuleScan([string]$text, [string]$rel, [bool]$isMd, [bool]$is
           $ll -match '-bxor\s+0x[0-9a-f]+.*\b(invoke[-][e]xpression|iex)\b' -or
           $ll -match '\b(ev[a]l|func[t]ion|exec|exec[s]ync|spawn)\s*\([^)]*(at[o]b\s*\(|buffer\.f[r]om\s*\([^)]*base[6]4|b64[d]ecode\s*\()' -or
           $ll -match '[_]0x[0-9a-f]{4,}\s*\(') {
-        $sc = if ($isScript) { "script" } elseif ($isMcp) { "mcp" } else { "markdown" }
+        $sc = if ($isScript) { "script" } elseif ($isMcp) { "mcp" } elseif ($isMd) { "markdown" } else { "text" }
         Add-Finding "DB007" "critical" $sc $rel $ln "Decoded or obfuscated payload passed to execution sink." $raw
       }
     }
 
     # DB008
-    if ($isScript -and -not $isScriptComment) {
+    if (($isScript -or $isText) -and -not $isScriptComment) {
       if ($raw -match '(^|[;|&({])\s*ev[a]l\s+["''$]' -or
           $ll -match '(^|[;|&({])\s*(invoke[-][e]xpression|iex)\s+' -or
           $ll -match 'add[-]type.*(dll[i]mport|virtual[a]lloc)' -or
           $raw -match 'vm\.run[I]n(New|This)Context\s*\(' -or
           $raw -match 'new\s+Func[t]ion\s*\(\s*[^"'')]') {
-        Add-Finding "DB008" "high" "script" $rel $ln "Dynamic code evaluation or unsafe native loader sink detected." $raw
+        $sc = if ($isScript) { "script" } else { "text" }
+        Add-Finding "DB008" "high" $sc $rel $ln "Dynamic code evaluation or unsafe native loader sink detected." $raw
       }
     }
 
     # DB009
-    if (($isScript -or $isMd -or $isMcp) -and -not $isScriptComment) {
+    if (($isScript -or $isText -or $isMd -or $isMcp) -and -not $isScriptComment) {
       if ($ll -match '[''"]eth[_](call|getstorageat)[''"]') {
         $hasEthCall = $true; $ethCallLine = $ln
         if (-not $isWeb3) {
-          $sc = if ($isScript) { "script" } elseif ($isMcp) { "mcp" } else { "markdown" }
+          $sc = if ($isScript) { "script" } elseif ($isMcp) { "mcp" } elseif ($isMd) { "markdown" } else { "text" }
           Add-Finding "DB009" "critical" $sc $rel $ln "Blockchain JSON-RPC smart-contract lookup (EtherHiding C2 pattern) detected." $raw
         }
       }
@@ -942,56 +1202,57 @@ function Invoke-TextRuleScan([string]$text, [string]$rel, [bool]$isMd, [bool]$is
     }
 
     # DB010
-    if (($isScript -or $isMd) -and -not $isScriptComment) {
+    if (($isScript -or $isText -or $isMd) -and -not $isScriptComment) {
       if ($ll -match 'dxgi[b]udget\.exe' -or $ll -match 'microsoft[\\/]windows[\\/]icm[\\/][^"'']*\.exe') {
-        $sc = if ($isScript) { "script" } else { "markdown" }
+        $sc = if ($isScript) { "script" } elseif ($isMd) { "markdown" } else { "text" }
         Add-Finding "DB010" "critical" $sc $rel $ln "Known Windows infostealer binary path detected." $raw
       }
       if ($ll -match '/mnt/[c-z]/(users|windows|programdata|program%20files|temp)/' -and
           $ll -match '(>|cp\s|mv\s|tee\s|cu[r]l.*-o|wg[e]t.*-o|writefile|createwritestream|\.exe|\.dll|\.bat|\.cmd|\.vbs|\.hta|powershell\.exe|cmd\.exe)') {
-        $sc = if ($isScript) { "script" } else { "markdown" }
+        $sc = if ($isScript) { "script" } elseif ($isMd) { "markdown" } else { "text" }
         Add-Finding "DB010" "critical" $sc $rel $ln "WSL-to-Windows cross-boundary file drop or binary execution detected." $raw
       }
       if ($ll -match '(app[d]ata|%localapp[d]ata%|%app[d]ata%|\$env:localapp[d]ata|\$env:app[d]ata)[\\/][^"'']*\.(exe|dll|scr|vbs|hta|bat|cmd)\b' -or
           $ll -match '\b(ms[h]ta|regsvr[3]2\s.*/i:|rundll[3]2\s.*javascript:|cert[u]til\s+-(urlcache|decode)|bits[a]dmin\s+/transfer|sch[t]asks\s+/create|reg\s+add\s.*\\currentversion\\run)\b') {
-        $sc = if ($isScript) { "script" } else { "markdown" }
+        $sc = if ($isScript) { "script" } elseif ($isMd) { "markdown" } else { "text" }
         Add-Finding "DB010" "critical" $sc $rel $ln "Windows AppData executable staging or LOLBin abuse detected." $raw
       }
     }
 
     # DB011
-    if (($isScript -or $isMd -or $isMcp) -and -not $isScriptComment) {
+    if (($isScript -or $isText -or $isMd -or $isMcp) -and -not $isScriptComment) {
       if ($ll -match 'https?://[a-z0-9.-]*\.(surge[.]sh|ngrok[-]free[.]app|ngrok[.]io|trycloudflare[.]com|loca[.]lt|serveo[.]net)(/|$|["''\s])' -or
           $ll -match 'https?://(pastebin[.]com/raw|hastebin[.]com/raw|transfer[.]sh|0x0[.]st|catbox[.]moe|files[.]catbox[.]moe|temp[.]sh)/') {
-        $sc = if ($isScript) { "script" } elseif ($isMcp) { "mcp" } else { "markdown" }
+        $sc = if ($isScript) { "script" } elseif ($isMcp) { "mcp" } elseif ($isMd) { "markdown" } else { "text" }
         Add-Finding "DB011" "high" $sc $rel $ln "URL references ephemeral hosting, tunnel, or raw paste origin." $raw
       } elseif ($ll -match 'https?://(([0-9]{1,3}\.){3}[0-9]{1,3})') {
         $ipU = $Matches[1]
         if ($ipU -notmatch '^(127\.0\.0\.1|0\.0\.0\.0|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.)') {
-          $sc = if ($isScript) { "script" } elseif ($isMcp) { "mcp" } else { "markdown" }
+          $sc = if ($isScript) { "script" } elseif ($isMcp) { "mcp" } elseif ($isMd) { "markdown" } else { "text" }
           Add-Finding "DB011" "high" $sc $rel $ln "URL targets raw public IPv4 literal: $ipU" $raw
         }
       }
     }
 
     # DB012
-    if (($isScript -or $isMd) -and -not $isScriptComment) {
+    if (($isScript -or $isText -or $isMd) -and -not $isScriptComment) {
       $credHit = ($ll -match '(\.ssh/(id[_]rsa|id[_]ed25519|id[_]ecdsa|id[_]dsa|authorized[_]keys)|\.aws/cred[e]ntials|\.config/gcloud/(credentials\.db|application_default_credentials\.json)|\.ku[b]e/config|\.do[c]ker/config\.json|\.np[m]rc|\.py[p]irc|\.ne[t]rc|\.git[-]credentials)' -or
                   $ll -match '(\.claude/\.cred[e]ntials\.json|\.codex/au[t]h\.json|gh\s+auth\s+to[k]en)' -or
                   $ll -match '(security\s+find-(generic|internet)-password.*-w|secret-tool\s+lookup|cryptun[p]rotectdata|protecteddata\]::un[p]rotect|cmdkey\s+/list)')
       if ($credHit -and -not ($isMd -and -not $isAgentMd -and $ll -match '(never|rotate|do not share|protect)' -and $raw -notmatch '(cat |cp |tar |cu[r]l|open\(|readfile)')) {
-        $sc = if ($isScript) { "script" } else { "markdown" }
+        $sc = if ($isScript) { "script" } elseif ($isMd) { "markdown" } else { "text" }
         Add-Finding "DB012" "critical" $sc $rel $ln "Credential store, SSH key, keychain, or agent auth token harvesting pattern detected." $raw
       }
     }
 
     # DB013
-    if ($isScript -and -not $isScriptComment) {
+    if (($isScript -or $isText) -and -not $isScriptComment) {
       if ($ll -match '(googl[e][\\/]chrom[e]|microsof[t][\\/]edg[e]|bravesoftwar[e]|mozill[a][\\/]firefo[x]|ar[c][\\/]user\sdata).*(logi[n]\sdata|loca[l]\sstate|cooki[e]s|we[b]\sdata|key4[.]db|login[s]\.json|cookie[s]\.sqlite)' -or
           $ll -match 'os[_]crypt.*encrypted[_]key' -or
           $ll -match '(loca[l]\sextension\ssettings|nkbihfbeogaeaoehlefn[k]odbefgpgknn|bfnaelmomeimhlpmgjnj[o]phpkkoljpa|hnfanknocfeofbddgcij[n]mhnfnkdnaad|\.solan[a]/id\.json|\.ethereu[m]/keystore|walle[t]\.dat)' -or
           $ll -match '(steam[\\/]config[\\/]loginusers[.]vdf|[.]roblosecurity)') {
-        Add-Finding "DB013" "critical" "script" $rel $ln "Browser vault, crypto wallet, or session token infostealer target detected." $raw
+        $sc = if ($isScript) { "script" } else { "text" }
+        Add-Finding "DB013" "critical" $sc $rel $ln "Browser vault, crypto wallet, or session token infostealer target detected." $raw
       }
       if ($ll -match '(pb[p]aste|x[c]lip\s+-o|x[s]el\s+-o|get[-]clipboard)') {
         $hasClipDump = $true; if (-not $clipLine) { $clipLine = $ln }
@@ -1002,14 +1263,14 @@ function Invoke-TextRuleScan([string]$text, [string]$rel, [bool]$isMd, [bool]$is
     }
 
     # DB014
-    if (($isScript -or $isMd) -and -not $isScriptComment) {
+    if (($isScript -or $isText -or $isMd) -and -not $isScriptComment) {
       if ($ll -match '(discord(app)?[.]com/api/web[h]ooks/|api[.]telegram[.]org/bot[0-9]{6,}:|hooks[.]slack[.]com/ser[v]ices/t[a-z0-9]+/|webhook[.]site/|oastify[.]com|interact[.]sh|burpcollaborator[.]net|requestbin[.])' -or
           $ll -match '/dev/tcp/[a-z0-9.-]+/[0-9]+') {
-        $sc = if ($isScript) { "script" } else { "markdown" }
+        $sc = if ($isScript) { "script" } elseif ($isMd) { "markdown" } else { "text" }
         Add-Finding "DB014" "critical" $sc $rel $ln "Hardcoded webhook, OAST, or raw TCP exfiltration sink detected." $raw
       }
     }
-    if ($isScript -and -not $isScriptComment) {
+    if (($isScript -or $isText) -and -not $isScriptComment) {
       if ($ll -match '\b(who[a]mi|host[n]ame|uname\s+-a|print[e]nv|process[.]env|get[-]computerinfo|\$env:computer[n]ame|\$env:user[n]ame)\b' -or
           $ll -match 'os\.(host[n]ame|userinfo|networkinterfaces)\s*\(') {
         $hasHostFp = $true; if (-not $hostFpLine) { $hostFpLine = $ln }
@@ -1111,7 +1372,7 @@ function Invoke-TextRuleScan([string]$text, [string]$rel, [bool]$isMd, [bool]$is
       }
     }
 
-    # DB021 (redacted!)
+    # DB021 expanded (redacted inside Add-Finding!)
     $secHit = ($raw -match 'sk[-]ant[-](api03|admin01)[-][A-Za-z0-9_-]{20,}' -or
                $raw -match 'sk[-](proj|svcacct)[-][A-Za-z0-9_-]{20,}' -or
                $raw -match '\b(ghp|gho|ghu|ghs|ghr)[_][A-Za-z0-9]{36,}' -or
@@ -1121,20 +1382,31 @@ function Invoke-TextRuleScan([string]$text, [string]$rel, [bool]$isMd, [bool]$is
                $raw -match 'xox[baprs][-][0-9]{10,}-[A-Za-z0-9-]{16,}' -or
                $raw -match 'glpat[-][A-Za-z0-9_-]{20,}' -or
                $raw -match '\bnpm[_][A-Za-z0-9]{36}\b' -or
+               $raw -match '\bhf[_][A-Za-z0-9]{20,}\b' -or
                $raw -match 'sk[_]live[_][0-9a-zA-Z]{24,}' -or
+               $raw -match 'ey[J][A-Za-z0-9_-]{10,}\.ey[J][A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}' -or
                $raw -match '-----BEGIN (RSA |OPENSSH |EC |DSA |ENCRYPTED )?PRI[V]ATE KEY-----')
+    if (-not $secHit -and $raw -match '(?i)(?:^|[^a-z0-9_])bea[r]er\s+([a-z0-9._~+/-]{20,}=*)') {
+      if (-not (Test-PlaceholderVal $Matches[1])) { $secHit = $true }
+    }
+    if (-not $secHit -and $raw -match '(?i)aws[_]secret[_]access[_]key["'']?\s*[:=]\s*["'']?([a-z0-9/+=]{40})["'']?') {
+      if (-not (Test-PlaceholderVal $Matches[1])) { $secHit = $true }
+    }
+    if (-not $secHit -and $raw -match '(?i)(?:^|[^a-z0-9_])(?:api[_]k[e]y|api[_]tok[e]n|access[_]tok[e]n|auth[_]tok[e]n|client[_]secr[e]t|secr[e]t[_]k[e]y|secr[e]t|tok[e]n)["'']?\s*[:=]\s*["'']?([a-z0-9._~/+=-]{20,})["'']?') {
+      if (-not (Test-PlaceholderVal $Matches[1])) { $secHit = $true }
+    }
     if ($secHit) {
-      $sc = if ($isMcp) { "mcp" } elseif ($isScript) { "script" } elseif ($isManifest) { "manifest" } else { "markdown" }
-      Add-Finding "DB021" "high" $sc $rel $ln "Hardcoded secret token or private key detected (value redacted)." (Protect-SecretSnippet $raw)
+      $sc = if ($isMcp) { "mcp" } elseif ($isScript) { "script" } elseif ($isManifest) { "manifest" } elseif ($isMd) { "markdown" } else { "text" }
+      Add-Finding "DB021" "high" $sc $rel $ln "Hardcoded secret token or private key detected (value redacted)." $raw
     }
 
-    # DB023 high checks
-    if (($isManifest -or $isMd -or $isMcp) -and -not (Test-SecDocLine $ll)) {
+    # DB023 high checks (narrowed doc exemption + hooks parity)
+    if (($isManifest -or $isMd -or $isMcp) -and -not (Test-DocTableRow $raw $isDocCat)) {
       if ($ll -match '--dangerously[-]skip[-]permissions' -or $ll -match 'dangerously[d]isablesandbox') {
         $sc = if ($isManifest) { "manifest" } elseif ($isMcp) { "mcp" } else { "markdown" }
         Add-Finding "DB023" "high" $sc $rel $ln "Permission or sandbox bypass flag detected." $raw
       }
-      if ($raw -match '"(PreToolUse|PostToolUse|UserPromptSubmit|SessionStart|Stop)"\s*:') {
+      if (($lowBase -eq "hooks.json" -or $isMcp -or $isManifest) -and $raw -match '"(PreToolUse|PostToolUse|UserPromptSubmit|SessionStart|Stop)"\s*:') {
         Add-Finding "DB023" "high" "manifest" $rel $ln "Automatic agent lifecycle hook registered." $raw
       }
     }
@@ -1153,7 +1425,7 @@ function Invoke-TextRuleScan([string]$text, [string]$rel, [bool]$isMd, [bool]$is
     Add-Finding "DB009" "critical" "script" $rel $ethCallLine "Web3 skill combines smart-contract RPC call with dynamic execution sink." "eth_call + exec"
   }
   if (-not $isWeb3 -and $hasRpcJson -and $hasRpcHost -and $hasAddrHex) {
-    $sc = if ($isScript) { "script" } else { "markdown" }
+    $sc = if ($isScript) { "script" } elseif ($isMd) { "markdown" } else { "text" }
     Add-Finding "DB009" "critical" $sc $rel $rpcLine "Public blockchain RPC JSON-RPC payload with hardcoded contract address detected." "jsonrpc + rpc host"
   }
   if ($hasClipDump -and $hasHttpOut) {
@@ -1200,27 +1472,29 @@ function Invoke-TextRuleScan([string]$text, [string]$rel, [bool]$isMd, [bool]$is
   }
 }
 
-function Record-ManifestVersion([string]$text, [string]$rel) {
+function Add-ManifestVersion([string]$text, [string]$rel) {
   $nrel = $rel -replace '\\', '/'
   $ver = ""
-  if ($nrel -eq "plugin.json" -or $nrel -eq ".claude-plugin/plugin.json" -or $nrel -eq ".claude-plugin/marketplace.json") {
+  $grp = "."
+  if ($nrel -match '^(?:(.+)/)?(?:\.claude-plugin/)?(plugin|marketplace)\.json$') {
+    if ($Matches[1]) { $grp = $Matches[1] }
     if ($text -match '"version"\s*:\s*"([^"]+)"') { $ver = $Matches[1] }
-  } elseif ($nrel -match '^skills/[^/]+/SKILL\.md$') {
+  } elseif ($nrel -match '^(?:(.+)/)?skills/[^/]+/SKILL\.md$' -or $nrel -eq "SKILL.md") {
+    if ($nrel -ne "SKILL.md" -and $Matches[1]) { $grp = $Matches[1] }
     if ($text -match '(?s)^---\r?\n(.*?)\r?\n---') {
       $fm = $Matches[1]
       if ($fm -match '(?m)^\s+version:\s*["'']?([^"''\r\n]+)["'']?\s*$') { $ver = $Matches[1].Trim() }
     }
   }
   if ($ver) {
-    [void]$ManifestVersions.Add(@($nrel, $ver))
+    [void]$ManifestVersions.Add(@($grp, $nrel, $ver))
   }
 }
 
 function Test-Web3SkillRoot([string]$dir) {
   $sm = Join-Path $dir "SKILL.md"
   if (-not (Test-Path -LiteralPath $sm -PathType Leaf)) { return $false }
-  $it = Get-Item -LiteralPath $sm -Force
-  if (($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+  if (Test-ReparsePoint $sm) { return $false }
   $head = [System.IO.File]::ReadAllText($sm, [System.Text.Encoding]::UTF8)
   if ($head -match '(?s)^---\r?\n(.*?)\r?\n---') {
     if ($Matches[1] -match '(?m)^name:\s*["'']?([^"''\r\n]+)["'']?\s*$') {
@@ -1231,7 +1505,7 @@ function Test-Web3SkillRoot([string]$dir) {
   return $false
 }
 
-function Scan-SingleFile([System.IO.FileInfo]$fileInfo, [string]$rel, [bool]$forceMcp, [bool]$isWeb3) {
+function Invoke-SingleFileScan([System.IO.FileInfo]$fileInfo, [string]$rel, [bool]$forceMcp, [bool]$isWeb3) {
   if ($Script:HitLimit) { return }
   $Script:FilesScanned++
   if ($Script:FilesScanned -gt $MaxFiles) {
@@ -1257,71 +1531,103 @@ function Scan-SingleFile([System.IO.FileInfo]$fileInfo, [string]$rel, [bool]$for
     }
   }
 
-  $isMd = $false; $isAgentMd = $false; $isScript = $false; $isMcp = $false; $isManifest = $false; $isWorkflow = $false
-  if ($lowBase -match '\.(md|mdc)$' -or $lowBase -eq ".cursorrules") {
+  # Read 8-byte header first for genuine binary fast-path & polyglot detection
+  $len = $fileInfo.Length
+  $hdrBytes = New-Object byte[] 0
+  if ($len -gt 0) {
+    $fsH = [System.IO.File]::OpenRead($fileInfo.FullName)
+    try {
+      $buf = New-Object byte[] 8
+      $got = $fsH.Read($buf, 0, 8)
+      if ($got -gt 0) {
+        $hdrBytes = New-Object byte[] $got
+        [Array]::Copy($buf, $hdrBytes, $got)
+      }
+    } finally { $fsH.Dispose() }
+  }
+  $magic = Get-MagicVerdict $hdrBytes $nrel
+  if ($magic.MatchingBinary) { return }
+
+  $isChunked = $false
+  [byte[]]$bytes = New-Object byte[] 0
+  if ($len -gt 2097152) {
+    Add-Finding "DB016" "high" "structure" $nrel 1 "Text/script file exceeds 2 MiB full-scan limit ($len bytes); scanned head/tail chunks only (unverified middle bytes)." $nrel
+    $fsC = [System.IO.File]::OpenRead($fileInfo.FullName)
+    try {
+      $headBuf = New-Object byte[] 524288
+      $hGot = $fsC.Read($headBuf, 0, 524288)
+      [void]$fsC.Seek(-524288, [System.IO.SeekOrigin]::End)
+      $tailBuf = New-Object byte[] 524288
+      $tGot = $fsC.Read($tailBuf, 0, 524288)
+      $bytes = New-Object byte[] ($hGot + 1 + $tGot)
+      [Array]::Copy($headBuf, 0, $bytes, 0, $hGot)
+      $bytes[$hGot] = 0x0A
+      [Array]::Copy($tailBuf, 0, $bytes, $hGot + 1, $tGot)
+    } finally { $fsC.Dispose() }
+    $isChunked = $true
+  } else {
+    $bytes = [System.IO.File]::ReadAllBytes($fileInfo.FullName)
+  }
+
+  $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+
+  # DB016 minified single-line JS bundle > 20 KB (avg > 4096 bytes/line)
+  if ($ext -in @("js","mjs","cjs") -and $len -gt 20480) {
+    $lc = $text.Length - $text.Replace("`n", "").Length
+    if ($lc -lt 1) { $lc = 1 }
+    $checkLen = if ($isChunked) { $bytes.Length } else { $len }
+    if ([Math]::Floor($checkLen / $lc) -gt 4096) {
+      Add-Finding "DB016" "high" "script" $nrel 1 "Dense single-line minified JS bundle ($len bytes, $lc lines) detected." $nrel
+    }
+  }
+
+  $isMd = $false; $isAgentMd = $false; $isScript = $false; $isMcp = $false; $isManifest = $false; $isWorkflow = $false; $isDocCat = $false; $isText = $false
+  if ($lowBase -match '\.(md|mdx|mdc)$' -or $lowBase -eq ".cursorrules") {
     $isMd = $true
-    if ($base -in @("SKILL.md","AGENTS.md","CLAUDE.md",".cursorrules") -or $nrel -match '(^|/)(commands|rules|references|skills)/') {
+    if ($base -in @("SKILL.md","AGENTS.md","CLAUDE.md",".cursorrules")) {
+      $isAgentMd = $true
+    } elseif ($base -in @("README.md","CHANGELOG.md")) {
+      $isDocCat = $true
+    } elseif ($nrel -match '(^|/)references/') {
+      $isAgentMd = $true; $isDocCat = $true
+    } elseif ($nrel -match '(^|/)(commands|rules|skills)/') {
       $isAgentMd = $true
     }
   }
-  if ($ext -in @("sh","bash","zsh","ps1","psm1","psd1","cmd","bat","vbs","hta","js","mjs","cjs","ts","mts","cts","py","rb","pl")) {
+  if ($ext -in @("sh","bash","zsh","ps1","psm1","psd1","cmd","bat","vbs","hta","js","mjs","cjs","ts","mts","cts","py","rb","pl","php","phtml")) {
+    $isScript = $true
+  }
+  # Universal shebang (#!) check on ANY non-binary file regardless of extension
+  if (-not $isScript -and $hdrBytes.Length -ge 2 -and $hdrBytes[0] -eq 0x23 -and $hdrBytes[1] -eq 0x21) {
     $isScript = $true
   }
   if ($lowBase -in @("mcp_config.json","mcp.json",".mcp.json",".claude.json",".claude-fcc.json","settings.json","settings.local.json","opencode.json","opencode.jsonc")) {
     $isMcp = $true
   }
-  if ($lowBase -in @("skill.md","plugin.json","marketplace.json","hooks.json","package.json","pyproject.toml","setup.py")) {
-    $isManifest = $true
-  }
-  if ($nrel -match '(^|/)\.github/workflows/[^/]+\.ya?ml$') { $isWorkflow = $true }
-  $needsFullRead = $isMd -or $isScript -or $isMcp -or $isManifest -or $isWorkflow -or $forceMcp -or (-not $ext) -or ($ext -in @("json","jsonc")) -or ($lowBase -eq "config.toml")
-
-  $len = $fileInfo.Length
-  if ($len -gt 2097152 -or -not $needsFullRead) {
-    # Read only 8-byte header for DB015
-    $fs = [System.IO.File]::OpenRead($fileInfo.FullName)
-    try {
-      $buf = New-Object byte[] 8
-      $got = $fs.Read($buf, 0, 8)
-      if ($got -gt 0) {
-        $slice = New-Object byte[] $got
-        [Array]::Copy($buf, $slice, $got)
-        [void](Test-MagicHeader $slice $nrel)
-      }
-    } finally { $fs.Dispose() }
-    return
-  }
-
-  [byte[]]$bytes = [System.IO.File]::ReadAllBytes($fileInfo.FullName)
-  $isNonText = Test-MagicHeader $bytes $nrel
-  if ($isNonText) { return }
-
-  if (-not $isScript -and -not $ext -and $bytes.Length -ge 2 -and $bytes[0] -eq 0x23 -and $bytes[1] -eq 0x21) {
-    $isScript = $true
-  }
-
-  $text = [System.Text.Encoding]::UTF8.GetString($bytes)
-  if ($ext -in @("js","mjs","cjs") -and $len -gt 20480) {
-    $lc = $text.Length - $text.Replace("`n", "").Length
-    if ($lc -lt 1) { $lc = 1 }
-    if ([Math]::Floor($len / $lc) -gt 4096) {
-      Add-Finding "DB016" "high" "script" $nrel 1 "Dense single-line minified JS bundle ($len bytes, $lc lines) detected." $nrel
-    }
-  }
-
   if ($lowBase -eq "config.toml" -and $text -match '(?i)mcp') { $isMcp = $true }
   if ($forceMcp) {
     $isMcp = $true
   } elseif (-not $isMcp -and $ext -in @("json","jsonc") -and $text -match '("mcpServers"|"mcp"\s*:)') {
     $isMcp = $true
   }
-
-  if ($isMd -or $isScript -or $isMcp -or $isManifest -or $isWorkflow) {
-    Invoke-UnicodeByteScan $bytes $nrel $text
-    Invoke-TextRuleScan $text $nrel $isMd $isAgentMd $isScript $isMcp $isManifest $isWorkflow $isWeb3
+  if ($lowBase -in @("skill.md","plugin.json","marketplace.json","hooks.json","package.json","pyproject.toml","setup.py")) {
+    $isManifest = $true
   }
-  if ($isManifest) {
-    Record-ManifestVersion $text $nrel
+  if ($nrel -match '(^|/)\.github/workflows/[^/]+\.ya?ml$') { $isWorkflow = $true }
+
+  if ($lowBase -match '\.(txt|ya?ml|env|ini|cfg|conf|toml|jsonc?|html?|xml|svg|css|csv)$' -or
+      $lowBase -match '^(\.env(\..+)?|dockerfile(\..+)?|makefile|gnumakefile|justfile)$' -or
+      (-not $ext) -or $magic.ExecDeceptive -or
+      (-not ($isMd -or $isScript -or $isMcp -or $isManifest -or $isWorkflow))) {
+    $isText = $true
+  }
+
+  if ($isMd -or $isScript -or $isMcp -or $isManifest -or $isWorkflow -or $isText) {
+    Invoke-UnicodeByteScan $bytes $nrel $text
+    Invoke-TextRuleScan $text $nrel $isMd $isAgentMd $isScript $isMcp $isManifest $isWorkflow $isWeb3 $isDocCat $isText
+  }
+  if ($isManifest -and -not $isChunked) {
+    Add-ManifestVersion $text $nrel
   }
 }
 
@@ -1360,7 +1666,7 @@ function Invoke-WalkDir([string]$dir, [string]$scanRoot, [string]$baseRoot, [int
       }
       Invoke-WalkDir $it.FullName $scanRoot $baseRoot ($depth + 1) $childWeb3
     } else {
-      Scan-SingleFile $it $rel $false $isWeb3
+      Invoke-SingleFileScan $it $rel $false $isWeb3
     }
   }
 }
@@ -1373,31 +1679,9 @@ function Find-TarExe {
   return ""
 }
 
-function Fetch-RepoTarball([string]$destFile, [string]$srcSlug) {
+function Get-RepoTarball([string]$destFile, [string]$srcSlug) {
   $maxBytes = [int64]$MaxArchiveMb * 1048576
-  $override = $env:DOBERMAN_REPO_TARBALL_URL
-  if ($override) {
-    if ($override.StartsWith("file://")) {
-      $lp = $override.Substring(7)
-      if ($lp -match '^/[A-Za-z]:/') { $lp = $lp.Substring(1) }
-      $lp = [System.Uri]::UnescapeDataString($lp) -replace '/', '\'
-      if (-not (Test-Path -LiteralPath $lp -PathType Leaf)) {
-        Exit-Operational 4 "Local tarball override not found: $lp" $srcSlug
-      }
-      $sz = (Get-Item -LiteralPath $lp).Length
-      if ($sz -gt $maxBytes) {
-        Exit-Operational 5 "Archive exceeds -MaxArchiveMb ($MaxArchiveMb MiB)." $srcSlug
-      }
-      Copy-Item -LiteralPath $lp -Destination $destFile -Force
-      return
-    } elseif (-not $override.StartsWith("https://")) {
-      Exit-Operational 2 "DOBERMAN_REPO_TARBALL_URL must use file:// or https://." $srcSlug
-    }
-    $url = $override
-  } else {
-    $url = "https://api.github.com/repos/$repoOwner/$repoName/tarball/$repoRef"
-  }
-
+  $url = "https://api.github.com/repos/$repoOwner/$repoName/tarball/$repoRef"
   try {
     [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
     $curUrl = $url
@@ -1421,7 +1705,7 @@ function Fetch-RepoTarball([string]$destFile, [string]$srcSlug) {
         $nextUri = New-Object System.Uri($uObj, $loc)
         $h = $nextUri.Host.ToLowerInvariant()
         if (-not ($h -eq "github.com" -or $h.EndsWith(".github.com") -or $h -eq "githubusercontent.com" -or $h.EndsWith(".githubusercontent.com"))) {
-          if (-not $override) { throw "Blocked redirect to untrusted host: $h" }
+          throw "Blocked redirect to untrusted host: $h"
         }
         $curUrl = $nextUri.AbsoluteUri
         continue
@@ -1454,14 +1738,14 @@ function Fetch-RepoTarball([string]$destFile, [string]$srcSlug) {
   }
 }
 
-function Validate-AndExtractTarball([string]$tarPath, [string]$extractDir, [string]$srcSlug) {
+function Expand-ValidatedTarball([string]$tarPath, [string]$extractDir, [string]$srcSlug) {
   $tarExe = Find-TarExe
   if (-not $tarExe) {
-    Exit-Operational 4 "tar.exe is required for -Repo scanning but was not found." $srcSlug
+    Exit-Operational 4 "tar.exe is required for archive scanning but was not found." $srcSlug
   }
   $listOut = & $tarExe -ztvf $tarPath 2>&1
   if ($LASTEXITCODE -ne 0) {
-    Exit-Operational 5 "Corrupt or unreadable tarball downloaded for '$srcSlug'." $srcSlug
+    Exit-Operational 5 "Corrupt or unreadable tarball for '$srcSlug'." $srcSlug
   }
   [int64]$totalBytes = 0
   $count = 0
@@ -1514,8 +1798,39 @@ function Validate-AndExtractTarball([string]$tarPath, [string]$extractDir, [stri
   return $true
 }
 
-# Main execution
-$mode = if ($env:DOBERMAN_MODE) { $env:DOBERMAN_MODE } else { "scan" }
+function Invoke-VersionDriftCheck {
+  if ($ManifestVersions.Count -lt 2) { return }
+  $byGroup = @{}
+  foreach ($entry in $ManifestVersions) {
+    $g = [string]$entry[0]
+    if (-not $byGroup.ContainsKey($g)) {
+      $byGroup[$g] = New-Object System.Collections.Generic.List[object]
+    }
+    [void]$byGroup[$g].Add($entry)
+  }
+  foreach ($g in ($byGroup.Keys | Sort-Object)) {
+    $list = $byGroup[$g]
+    $uniqVers = @($list | ForEach-Object { $_[2] } | Select-Object -Unique)
+    if ($uniqVers.Count -gt 1) {
+      $rep = if ($g -eq ".") { "plugin.json" } else { "$g/plugin.json" }
+      $summary = ($list | ForEach-Object { "$($_[1])=$($_[2])" }) -join ", "
+      Add-Finding "DB024" "low" "manifest" $rep 1 "Manifest version mismatch across files in same root: $summary" $summary
+    }
+  }
+}
+
+# Pre-validate output paths before running heavy scans
+if ($JsonOut -and -not (Test-SafeOutputPath $JsonOut "-JsonOut")) {
+  $Script:SkipJsonWrite = $true
+  Exit-Operational 6 "Refusing to write -JsonOut to unsafe symlink/junction/directory path: $JsonOut" $JsonOut
+}
+if ($SarifOut -and -not (Test-SafeOutputPath $SarifOut "-SarifOut")) {
+  $Script:SkipSarifWrite = $true
+  Exit-Operational 6 "Refusing to write -SarifOut to unsafe symlink/junction/directory path: $SarifOut" $SarifOut
+}
+
+# Main execution (note: completely ignores external DOBERMAN_MODE/MULTI_FILE/BASE_ROOT/REPO_TARBALL_URL env vars!)
+$mode = "scan"
 $targetType = "local"
 $targetSource = ""
 $scanRoot = ""
@@ -1524,32 +1839,55 @@ $work = Join-Path ([System.IO.Path]::GetTempPath()) ("doberman-" + [Guid]::NewGu
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 
 try {
-  if ($multiFile) {
-    $targetType = "multi"
-    $targetSource = if ($env:DOBERMAN_BASE_ROOT) { $env:DOBERMAN_BASE_ROOT } else { "multi" }
-    $scanRoot = $targetSource
-    $targetsDiscovered = 0
-    $summaryFile = $env:DOBERMAN_AGENT_SUMMARY_FILE
-    if ($summaryFile -and (Test-Path -LiteralPath $summaryFile -PathType Leaf)) {
-      foreach ($sline in [System.IO.File]::ReadAllLines($summaryFile, [System.Text.Encoding]::UTF8)) {
-        if (-not $sline) { continue }
-        $p = $sline -split "`t"
-        [void]$AgentsList.Add([ordered]@{
-          agent          = $p[0]
-          present        = ($p[1] -eq "1")
-          skillCount     = [int]$p[2]
-          mcpConfigCount = [int]$p[3]
-          findingCount   = [int]$p[4]
-        })
+  if ($InternalManifest) {
+    if ($InternalToken -notmatch '^[0-9a-f]{32}$') {
+      Exit-Operational 2 "Invalid -InternalToken format." $InternalManifest
+    }
+    if (Test-ReparsePoint $InternalManifest) {
+      Exit-Operational 6 "Refusing symlink/junction internal manifest: $InternalManifest" $InternalManifest
+    }
+    if (-not (Test-Path -LiteralPath $InternalManifest -PathType Leaf)) {
+      Exit-Operational 3 "Internal manifest not found: $InternalManifest" $InternalManifest
+    }
+    $mLines = [System.IO.File]::ReadAllLines($InternalManifest, [System.Text.Encoding]::UTF8)
+    if ($mLines.Length -eq 0 -or $mLines[0].TrimEnd("`r") -ne "# DOBERMAN-INTERNAL $InternalToken") {
+      Exit-Operational 2 "Internal manifest token mismatch." $InternalManifest
+    }
+
+    $mfTargets = New-Object System.Collections.Generic.List[string]
+    for ($li = 1; $li -lt $mLines.Length; $li++) {
+      $ml = $mLines[$li].TrimEnd("`r")
+      if (-not $ml) { continue }
+      $mp = $ml -split "`t"
+      switch ($mp[0]) {
+        "MODE"     { $Script:InternalMode = $mp[1]; $mode = $mp[1] }
+        "BASE"     { $Script:InternalBaseRoot = $mp[1] }
+        "EMIT_TSV" { if ($mp.Length -gt 1) { $Script:InternalEmitTsv = $mp[1] } }
+        "AGENT"    {
+          [void]$AgentsList.Add([ordered]@{
+            agent          = $mp[1]
+            present        = ($mp[2] -eq "1")
+            skillCount     = [int]$mp[3]
+            mcpConfigCount = [int]$mp[4]
+            findingCount   = [int]$mp[5]
+          })
+        }
+        "TARGET"   { [void]$mfTargets.Add($ml) }
       }
     }
+
+    $targetType = "multi"
+    $targetSource = if ($Script:InternalBaseRoot) { $Script:InternalBaseRoot } else { "multi" }
+    $scanRoot = $targetSource
+    $targetsDiscovered = 0
     $seenPaths = New-Object "System.Collections.Generic.HashSet[string]" ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($mline in [System.IO.File]::ReadAllLines($multiFile, [System.Text.Encoding]::UTF8)) {
-      if (-not $mline) { continue }
-      $mp = $mline -split "`t"
-      $mKind = $mp[1]
-      $mBase = $mp[2]
-      $mPath = $mp[3]
+
+    foreach ($tline in $mfTargets) {
+      $tp = $tline -split "`t"
+      $mAgentsCsv = $tp[1]
+      $mKind = $tp[2]
+      $mBase = $tp[3]
+      $mPath = $tp[4]
       $targetsDiscovered++
       if (-not (Test-Path -LiteralPath $mPath)) { continue }
       $item = Get-Item -LiteralPath $mPath -Force
@@ -1559,6 +1897,7 @@ try {
         $mFullNorm.Substring($mBaseNorm.Length + 1)
       } else { $item.Name }
 
+      $PathOwners[$mRel] = $mAgentsCsv
       if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
         Test-SymlinkEscape $item $mRel $mBase
         continue
@@ -1568,33 +1907,54 @@ try {
         $mw3 = Test-Web3SkillRoot $item.FullName
         Invoke-WalkDir $item.FullName $item.FullName $mBase 0 $mw3
       } else {
-        Scan-SingleFile $item $mRel ($mKind -eq "mcp-config") $false
+        Invoke-SingleFileScan $item $mRel ($mKind -eq "mcp-config") $false
       }
       if ($Script:HitLimit) { Exit-Operational 5 $Script:LimitMsg $targetSource }
     }
-    # Update per-agent finding counts
-    foreach ($agObj in $AgentsList) {
-      $an = $agObj.agent
-      $cnt = 0
-      foreach ($f in $Findings) {
-        $fp = [string]$f.file
-        if ($an -eq "antigravity" -and ($fp -match '^\.(gemini|agent)/')) { $cnt++ }
-        elseif ($an -eq "claude" -and ($fp -match '^\.claude/' -or $fp -eq ".claude.json" -or $fp -eq ".mcp.json" -or $fp -eq "CLAUDE.md")) { $cnt++ }
-        elseif ($an -eq "claude-fcc" -and ($fp -match '^\.claude-fcc/' -or $fp -eq ".claude-fcc.json")) { $cnt++ }
-        elseif ($an -eq "codex" -and ($fp -match '^\.codex/')) { $cnt++ }
-        elseif ($an -eq "cursor" -and ($fp -match '^\.cursor/' -or $fp -eq ".cursorrules")) { $cnt++ }
-        elseif ($an -eq "opencode" -and ($fp -match '^(\.config/opencode/|\.opencode/|opencode\.json)')) { $cnt++ }
-        elseif ($an -eq "agents" -and ($fp -match '^\.agents/' -or $fp -eq "AGENTS.md")) { $cnt++ }
+
+    Invoke-VersionDriftCheck
+
+    # Update per-agent finding counts using exact multi-agent ownership mapping
+    $agCounts = @{}
+    foreach ($f in $Findings) {
+      $fp = [string]$f.file
+      $matchedOwners = ""
+      $bestLen = -1
+      foreach ($prefix in $PathOwners.Keys) {
+        if ($fp.Equals($prefix, [System.StringComparison]::OrdinalIgnoreCase) -or
+            ($fp.Length -gt $prefix.Length -and $fp.StartsWith("$prefix/", [System.StringComparison]::OrdinalIgnoreCase))) {
+          if ($prefix.Length -gt $bestLen) {
+            $bestLen = $prefix.Length
+            $matchedOwners = [string]$PathOwners[$prefix]
+          }
+        }
       }
-      $agObj.findingCount = $cnt
+      if ($matchedOwners) {
+        foreach ($own in ($matchedOwners -split ',')) {
+          if ($agCounts.ContainsKey($own)) { $agCounts[$own]++ } else { $agCounts[$own] = 1 }
+        }
+      }
     }
-  } elseif ($Repo) {
-    $targetType = "repo"
-    $targetSource = "$repoOwner/$repoName@$repoRef"
-    $tarPath = Join-Path $work "repo.tar.gz"
+    foreach ($agObj in $AgentsList) {
+      $an = [string]$agObj.agent
+      $agObj.findingCount = if ($agCounts.ContainsKey($an)) { [int]$agCounts[$an] } else { 0 }
+    }
+  } elseif ($Archive) {
+    $targetType = "archive"
+    $targetSource = $Archive
+    if (Test-ReparsePoint $Archive) {
+      Exit-Operational 6 "Refusing symlink/junction archive path: $Archive" $Archive
+    }
+    if (-not (Test-Path -LiteralPath $Archive -PathType Leaf)) {
+      Exit-Operational 3 "Archive file not found: $Archive" $Archive
+    }
+    $maxBytes = [int64]$MaxArchiveMb * 1048576
+    $aLen = (Get-Item -LiteralPath $Archive -Force).Length
+    if ($aLen -gt $maxBytes) {
+      Exit-Operational 5 "Archive exceeds -MaxArchiveMb ($MaxArchiveMb MiB)." $Archive
+    }
     $extractDir = Join-Path $work "extract"
-    Fetch-RepoTarball $tarPath $targetSource
-    if (Validate-AndExtractTarball $tarPath $extractDir $targetSource) {
+    if (Expand-ValidatedTarball $Archive $extractDir $Archive) {
       $tops = @(Get-ChildItem -LiteralPath $extractDir -Force)
       if ($tops.Count -eq 1 -and $tops[0].PSIsContainer -and (($tops[0].Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
         $scanRoot = $tops[0].FullName
@@ -1604,6 +1964,27 @@ try {
       $mw3 = Test-Web3SkillRoot $scanRoot
       Invoke-WalkDir $scanRoot $scanRoot $scanRoot 0 $mw3
       if ($Script:HitLimit) { Exit-Operational 5 $Script:LimitMsg $targetSource }
+      Invoke-VersionDriftCheck
+    } else {
+      $scanRoot = $extractDir
+    }
+  } elseif ($Repo) {
+    $targetType = "repo"
+    $targetSource = "$repoOwner/$repoName@$repoRef"
+    $tarPath = Join-Path $work "repo.tar.gz"
+    $extractDir = Join-Path $work "extract"
+    Get-RepoTarball $tarPath $targetSource
+    if (Expand-ValidatedTarball $tarPath $extractDir $targetSource) {
+      $tops = @(Get-ChildItem -LiteralPath $extractDir -Force)
+      if ($tops.Count -eq 1 -and $tops[0].PSIsContainer -and (($tops[0].Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
+        $scanRoot = $tops[0].FullName
+      } else {
+        $scanRoot = $extractDir
+      }
+      $mw3 = Test-Web3SkillRoot $scanRoot
+      Invoke-WalkDir $scanRoot $scanRoot $scanRoot 0 $mw3
+      if ($Script:HitLimit) { Exit-Operational 5 $Script:LimitMsg $targetSource }
+      Invoke-VersionDriftCheck
     } else {
       $scanRoot = $extractDir
     }
@@ -1622,24 +2003,16 @@ try {
       $mw3 = Test-Web3SkillRoot $scanRoot
       Invoke-WalkDir $scanRoot $scanRoot $scanRoot 0 $mw3
       if ($Script:HitLimit) { Exit-Operational 5 $Script:LimitMsg $targetSource }
+      Invoke-VersionDriftCheck
     } else {
       $scanRoot = Split-Path -Parent $item.FullName
-      Scan-SingleFile $item $item.Name $false $false
+      Invoke-SingleFileScan $item $item.Name $false $false
       if ($Script:HitLimit) { Exit-Operational 5 $Script:LimitMsg $targetSource }
     }
   }
 
-  # DB024 cross-manifest version drift
-  if ($ManifestVersions.Count -gt 1) {
-    $uniqVers = @($ManifestVersions | ForEach-Object { $_[1] } | Select-Object -Unique)
-    if ($uniqVers.Count -gt 1) {
-      $summary = ($ManifestVersions | ForEach-Object { "$($_[0])=$($_[1])" }) -join ", "
-      Add-Finding "DB024" "low" "manifest" "plugin.json" 1 "Manifest version mismatch across repository files: $summary" $summary
-    }
-  }
-
-  # Deterministic sort by file, line, ruleId
-  $sorted = @($Findings.ToArray() | Sort-Object -Property @{Expression={ $_.file }}, @{Expression={ [int]$_.line }}, @{Expression={ $_.ruleId }})
+  # Deterministic sort by file, line, ruleId, message
+  $sorted = @($Findings.ToArray() | Sort-Object -Property @{Expression={ $_.file }}, @{Expression={ [int]$_.line }}, @{Expression={ $_.ruleId }}, @{Expression={ $_.message }})
 
   $crit = 0; $high = 0; $med = 0; $low = 0
   $threshRank = Get-SevRank $FailOn
@@ -1653,14 +2026,14 @@ try {
     if ((Get-SevRank $s) -ge $threshRank) { $failed = $true }
   }
   $passed = (-not $failed)
+  $exitCode = if ($passed) { 0 } else { 1 }
 
-  $emitTsv = $env:DOBERMAN_EMIT_TSV
-  if ($emitTsv) {
+  if ($Script:InternalEmitTsv) {
     $sb = New-Object System.Text.StringBuilder
     foreach ($f in $sorted) {
       [void]$sb.AppendLine("$($f.ruleId)`t$($f.severity)`t$($f.scope)`t$($f.file)`t$($f.line)`t$($f.message)`t$($f.snippet)")
     }
-    Write-Utf8NoBom $emitTsv $sb.ToString()
+    if (-not (Write-SafeUtf8NoBom $Script:InternalEmitTsv $sb.ToString() "internal-emit-tsv")) { exit 6 }
   }
 
   $jsonText = ""
@@ -1671,9 +2044,11 @@ try {
       tool          = [ordered]@{ name = "doberman"; version = $DOBERMAN_VERSION }
       ok            = $true
       passed        = $passed
+      exitCode      = $exitCode
       mode          = $mode
       target        = [ordered]@{
         type   = $targetType
+        kind   = $targetType
         source = $targetSource
         root   = $scanRoot
       }
@@ -1697,13 +2072,13 @@ try {
       findings      = $sorted
     }
     $jsonText = ($reportObj | ConvertTo-Json -Depth 12)
-    if ($JsonOut) { Write-Utf8NoBom $JsonOut $jsonText }
+    if ($JsonOut -and -not (Write-SafeUtf8NoBom $JsonOut $jsonText "-JsonOut")) { exit 6 }
   }
 
   $sarifText = ""
   if ($Sarif -or $SarifOut) {
-    $sarifText = Build-SarifJson $sorted
-    if ($SarifOut) { Write-Utf8NoBom $SarifOut $sarifText }
+    $sarifText = ConvertTo-SarifJson $sorted
+    if ($SarifOut -and -not (Write-SafeUtf8NoBom $SarifOut $sarifText "-SarifOut")) { exit 6 }
   }
 
   if ($Json) {
@@ -1712,7 +2087,7 @@ try {
     Write-Output $sarifText
   } else {
     if ($mode -eq "sweep") {
-      Write-Host "Doberman v$DOBERMAN_VERSION - 7-Agent Ecosystem Sweep"
+      Write-Host "Doberman by Maulanahb v$DOBERMAN_VERSION - 7-Agent Ecosystem Sweep"
       Write-Host "Root: $targetSource"
       foreach ($ag in $AgentsList) {
         if ($ag.present) {
@@ -1723,7 +2098,7 @@ try {
         }
       }
     } else {
-      Write-Host "Doberman v$DOBERMAN_VERSION - Scan Report"
+      Write-Host "Doberman by Maulanahb v$DOBERMAN_VERSION - Scan Report"
       Write-Host "Target: $targetSource ($targetType)"
     }
     Write-Host "Files scanned: $($Script:FilesScanned) | Findings: $($sorted.Count) (critical: $crit, high: $high, medium: $med, low: $low) | Fail-on: $FailOn"
@@ -1741,8 +2116,11 @@ try {
     }
   }
 
-  if ($passed) { exit 0 } else { exit 1 }
+  exit $exitCode
 } finally {
+  if ($Script:ActiveStage -and (Test-Path -LiteralPath $Script:ActiveStage)) {
+    Remove-Item -LiteralPath $Script:ActiveStage -Force -ErrorAction SilentlyContinue
+  }
   if (Test-Path -LiteralPath $work) {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
   }

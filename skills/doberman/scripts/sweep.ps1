@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Doberman v0.1.0 - 7-agent installed ecosystem sweep (PowerShell 5.1 & pwsh 7+).
+  Doberman by Maulanahb v0.1.1 - 7-agent installed ecosystem sweep (PowerShell 5.1 & pwsh 7+).
 #>
 [CmdletBinding()]
 param(
@@ -15,8 +15,8 @@ param(
   [string]$SarifOut = "",
   [string]$FailOn = "",
   [string[]]$IgnoreRule = @(),
-  [switch]$Strict,
   [int]$MaxFiles = 0,
+  [switch]$Strict,
   [switch]$Help
 )
 
@@ -38,8 +38,8 @@ Options:
   -SarifOut <file>    Write SARIF 2.1.0 report to file
   -FailOn <level>     critical | high | medium | low | none (default: high)
   -IgnoreRule <ids>   Rule IDs to suppress (DB001..DB024)
-  -Strict             Default threshold medium + human-doc advisories
   -MaxFiles <n>       Max files scanned before exit 5 (default: 25000)
+  -Strict             Default threshold medium + human-doc advisories
 "@
   exit 0
 }
@@ -66,28 +66,44 @@ if ($Project) {
   $baseRoot = (Resolve-Path -LiteralPath $effectiveHome).Path
 }
 
-function Count-Skills([string]$dir) {
+function Get-SkillCount([string]$dir) {
   if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return 0 }
   $it = Get-Item -LiteralPath $dir -Force
   if (($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return 0 }
   return @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue | Where-Object { $_.PSIsContainer -or (($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) }).Count
 }
 
+function New-HexNonce128 {
+  $buf = New-Object byte[] 16
+  $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+  try { $rng.GetBytes($buf) } finally { $rng.Dispose() }
+  $sb = New-Object System.Text.StringBuilder
+  foreach ($b in $buf) { [void]$sb.Append($b.ToString("x2")) }
+  return $sb.ToString()
+}
+
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ("doberman-sweep-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 
-$prevMode = $env:DOBERMAN_MODE
-$prevBase = $env:DOBERMAN_BASE_ROOT
-$prevMulti = $env:DOBERMAN_MULTI_FILE
-$prevSum = $env:DOBERMAN_AGENT_SUMMARY_FILE
-
 try {
-  $targets = New-Object System.Collections.Generic.List[string]
+  $targetMap = [ordered]@{}
   $summary = New-Object System.Collections.Generic.List[string]
 
   $agentList = if ($Agent -eq "all") {
     @("antigravity", "claude", "claude-fcc", "codex", "cursor", "opencode", "agents")
   } else { @($Agent) }
+
+  function Register-SweepTarget([string]$ag, [string]$kind, [string]$fullPath) {
+    $key = $fullPath.ToLowerInvariant()
+    if (-not $targetMap.Contains($key)) {
+      $targetMap[$key] = @{ Agents = New-Object System.Collections.Generic.List[string]; Kind = $kind; Path = $fullPath }
+      [void]$targetMap[$key].Agents.Add($ag)
+    } else {
+      if ($targetMap[$key].Agents -notcontains $ag) {
+        [void]$targetMap[$key].Agents.Add($ag)
+      }
+    }
+  }
 
   foreach ($ag in $agentList) {
     $pres = 0; $skills = 0; $mcps = 0
@@ -173,55 +189,64 @@ try {
       $full = Join-Path $baseRoot ($d -replace '/', '\')
       if (Test-Path -LiteralPath $full) {
         $pres = 1
-        [void]$targets.Add("$ag`tskills-dir`t$baseRoot`t$full")
-        if ($skillCountDirs -contains $d) { $skills += Count-Skills $full }
+        Register-SweepTarget $ag "skills-dir" $full
+        if ($skillCountDirs -contains $d) { $skills += Get-SkillCount $full }
       }
     }
     foreach ($mf in $mcpFiles) {
       $full = Join-Path $baseRoot ($mf -replace '/', '\')
       if (Test-Path -LiteralPath $full) {
         $pres = 1; $mcps++
-        [void]$targets.Add("$ag`tmcp-config`t$baseRoot`t$full")
+        Register-SweepTarget $ag "mcp-config" $full
       }
     }
     foreach ($df in $files) {
       $full = Join-Path $baseRoot ($df -replace '/', '\')
       if (Test-Path -LiteralPath $full) {
         $pres = 1
-        [void]$targets.Add("$ag`tagent-doc`t$baseRoot`t$full")
+        Register-SweepTarget $ag "agent-doc" $full
       }
     }
-    [void]$summary.Add("$ag`t$pres`t$skills`t$mcps`t0")
+    [void]$summary.Add("AGENT`t$ag`t$pres`t$skills`t$mcps`t0")
   }
 
-  $multiPath = Join-Path $work "targets.tsv"
-  $sumPath = Join-Path $work "agents.tsv"
-  [System.IO.File]::WriteAllText($multiPath, (($targets.ToArray() -join "`n") + $(if ($targets.Count -gt 0) { "`n" } else { "" })), $UTF8_NO_BOM)
-  [System.IO.File]::WriteAllText($sumPath, (($summary.ToArray() -join "`n") + "`n"), $UTF8_NO_BOM)
+  $nonce = New-HexNonce128
+  $mfLines = New-Object System.Collections.Generic.List[string]
+  [void]$mfLines.Add("# DOBERMAN-INTERNAL $nonce")
+  [void]$mfLines.Add("MODE`tsweep")
+  [void]$mfLines.Add("BASE`t$baseRoot")
+  [void]$mfLines.Add("EMIT_TSV`t")
+  foreach ($s in $summary) { [void]$mfLines.Add($s) }
+  foreach ($k in $targetMap.Keys) {
+    $entry = $targetMap[$k]
+    $agCsv = ($entry.Agents.ToArray() -join ',')
+    [void]$mfLines.Add("TARGET`t$agCsv`t$($entry.Kind)`t$baseRoot`t$($entry.Path)")
+  }
 
-  $env:DOBERMAN_MODE = "sweep"
-  $env:DOBERMAN_BASE_ROOT = $baseRoot
-  $env:DOBERMAN_MULTI_FILE = $multiPath
-  $env:DOBERMAN_AGENT_SUMMARY_FILE = $sumPath
+  $manifestPath = Join-Path $work "internal-manifest.tsv"
+  $fsM = New-Object System.IO.FileStream($manifestPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+  try {
+    $mb = $UTF8_NO_BOM.GetBytes(($mfLines.ToArray() -join "`n") + "`n")
+    $fsM.Write($mb, 0, $mb.Length)
+  } finally { $fsM.Dispose() }
 
-  $splat = @{}
+  $splat = @{
+    InternalManifest = $manifestPath
+    InternalToken    = $nonce
+  }
   if ($Json) { $splat["Json"] = $true }
   if ($Sarif) { $splat["Sarif"] = $true }
   if ($JsonOut) { $splat["JsonOut"] = $JsonOut }
   if ($SarifOut) { $splat["SarifOut"] = $SarifOut }
   if ($FailOn) { $splat["FailOn"] = $FailOn }
   if ($IgnoreRule.Count -gt 0) { $splat["IgnoreRule"] = $IgnoreRule }
-  if ($Strict) { $splat["Strict"] = $true }
   if ($MaxFiles -gt 0) { $splat["MaxFiles"] = $MaxFiles }
+  if ($Strict) { $splat["Strict"] = $true }
 
   & $scanPs1 @splat
   $rc = $LASTEXITCODE
   exit $rc
 } finally {
-  $env:DOBERMAN_MODE = $prevMode
-  $env:DOBERMAN_BASE_ROOT = $prevBase
-  $env:DOBERMAN_MULTI_FILE = $prevMulti
-  $env:DOBERMAN_AGENT_SUMMARY_FILE = $prevSum
   if (Test-Path -LiteralPath $work) {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
   }

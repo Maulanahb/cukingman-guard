@@ -1,8 +1,8 @@
 #!/bin/sh
-# Doberman v0.1.0 — SHA-256 tamper-evident skill & MCP lockfile (POSIX sh).
+# Doberman by Maulanahb v0.1.1 — SHA-256 tamper-evident skill & MCP lockfile (POSIX sh).
 set -eu
 
-DOBERMAN_VERSION="0.1.0"
+DOBERMAN_VERSION="0.1.1"
 
 usage() {
   cat <<'EOF'
@@ -19,6 +19,14 @@ Options:
   --allow-findings     Permit --init / --update even when critical/high findings exist
   --json               Emit JSON result to stdout
   -h, --help           Show this help and exit 0
+
+Exit codes:
+  0  Intact / initialized / updated
+  1  Drift detected (--verify) or blocked by security findings (--init/--update)
+  2  CLI argument / validation error
+  3  Lockfile or target directory not found
+  5  Directory depth limit (64) exceeded
+  6  Unsafe path (symlink refused) or hostile filename control character
 EOF
 }
 
@@ -140,6 +148,46 @@ else
   [ -n "$lockfile" ] || lockfile="$base_root/.agents/doberman.lock.json"
 fi
 
+# Verify lockfile target path & parent dir are not symlinks
+check_safe_lock_path() {
+  _cl_dest=$1
+  if [ -L "$_cl_dest" ]; then
+    echo "Error: refusing symlink lockfile path: $_cl_dest" >&2
+    exit 6
+  fi
+  if [ -d "$_cl_dest" ]; then
+    echo "Error: lockfile path is a directory: $_cl_dest" >&2
+    exit 6
+  fi
+  _cl_dir=$(dirname -- "$_cl_dest")
+  case "$_cl_dir" in
+    /|/tmp|/var|/var/tmp) ;;
+    *)
+      if [ -L "$_cl_dir" ]; then
+        echo "Error: refusing lockfile inside symlink directory: $_cl_dir" >&2
+        exit 6
+      fi ;;
+  esac
+}
+
+# Reject filenames containing tab, CR, LF, or ASCII control chars (0x00..0x1F, 0x7F)
+check_clean_filename() {
+  if ! DB_PATH="$1" awk '
+    BEGIN {
+      for (k = 0; k < 128; k++) ord[sprintf("%c", k)] = k
+      s = ENVIRON["DB_PATH"]
+      for (i = 1; i <= length(s); i++) {
+        c = ord[substr(s, i, 1)]
+        if (c != "" && (c < 32 || c == 127)) exit 1
+      }
+      exit 0
+    }
+  '; then
+    echo "Error: refusing lockfile operation on filename with control characters." >&2
+    exit 6
+  fi
+}
+
 # Detect portable SHA-256 command
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -154,42 +202,56 @@ sha256_file() {
   fi
 }
 
+active_stage=""
 _old_umask=$(umask)
 umask 077
 _tmpdir=${TMPDIR:-/tmp}
 _tmpdir=${_tmpdir%/}
 work=$(mktemp -d "$_tmpdir/doberman-lock.XXXXXX")
 umask "$_old_umask"
-trap 'rm -rf "$work"' EXIT INT TERM HUP
+cleanup_lock() {
+  if [ -n "$active_stage" ] && [ -e "$active_stage" ]; then
+    rm -f -- "$active_stage"
+  fi
+  rm -rf -- "$work"
+}
+trap 'cleanup_lock' EXIT INT TERM HUP
 
 entries_tsv="$work/entries.tsv"
 scan_targets="$work/targets.tsv"
+seen_canonical="$work/seen_canon.txt"
 : > "$entries_tsv"
 : > "$scan_targets"
+: > "$seen_canonical"
 
-# Subshell recursive collector for lockable files (never follows symlinks)
+# Subshell recursive collector for lockable files (never follows symlinks; exit 5 on depth > 64; exit 6 on control chars)
 collect_dir_files() (
   _ca=$1
   _ck=$2
   _cd=$3
   _cdepth=$4
-  [ "$_cdepth" -le 64 ] || return 0
+  if [ "$_cdepth" -gt 64 ]; then
+    echo "Error: lockfile traversal exceeded maximum directory depth (64) at $_cd." >&2
+    exit 5
+  fi
   for _e in "$_cd"/* "$_cd"/.*; do
     [ -e "$_e" ] || [ -L "$_e" ] || continue
     _b=${_e##*/}
     case "$_b" in .|..|.git) continue ;; esac
     _rel=${_e#"$base_root"/}
+    check_clean_filename "$_rel" || exit $?
     _id="$lock_scope:$_ca:$_rel"
     if [ -L "$_e" ]; then
       printf '%s\t%s\t%s\t%s\tSYMLINK\t0\n' "$_id" "$_ca" "$_ck" "$_rel" >> "$entries_tsv"
     elif [ -d "$_e" ]; then
-      collect_dir_files "$_ca" "$_ck" "$_e" $((_cdepth + 1))
+      collect_dir_files "$_ca" "$_ck" "$_e" $((_cdepth + 1)) || exit $?
     elif [ -f "$_e" ]; then
       _h=$(sha256_file "$_e")
       _sz=$(wc -c < "$_e" | tr -d ' \t\r\n')
       printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$_id" "$_ca" "$_ck" "$_rel" "$_h" "$_sz" >> "$entries_tsv"
     fi
   done
+  exit 0
 )
 
 collect_single_file() {
@@ -197,7 +259,13 @@ collect_single_file() {
   _ck=$2
   _fp=$3
   [ -e "$_fp" ] || [ -L "$_fp" ] || return 0
+  # Deduplicate shared paths (e.g. .claude/ across claude and claude-fcc in --project mode)
+  if grep -Fxq -- "$_fp" "$seen_canonical" 2>/dev/null; then
+    return 0
+  fi
+  printf '%s\n' "$_fp" >> "$seen_canonical"
   _rel=${_fp#"$base_root"/}
+  check_clean_filename "$_rel" || exit $?
   _id="$lock_scope:$_ca:$_rel"
   printf '%s\t%s\t%s\t%s\n' "$_ca" "$_ck" "$base_root" "$_fp" >> "$scan_targets"
   if [ -L "$_fp" ]; then
@@ -214,12 +282,20 @@ collect_dir_target() {
   _ck=$2
   _dp=$3
   [ -d "$_dp" ] || [ -L "$_dp" ] || return 0
+  # Deduplicate shared directories across agents
+  if grep -Fxq -- "$_dp" "$seen_canonical" 2>/dev/null; then
+    return 0
+  fi
+  printf '%s\n' "$_dp" >> "$seen_canonical"
+  _rel=${_dp#"$base_root"/}
+  check_clean_filename "$_rel" || exit $?
   printf '%s\t%s\t%s\t%s\n' "$_ca" "$_ck" "$base_root" "$_dp" >> "$scan_targets"
   if [ -L "$_dp" ]; then
-    _rel=${_dp#"$base_root"/}
     printf '%s\t%s\t%s\t%s\tSYMLINK\t0\n' "$lock_scope:$_ca:$_rel" "$_ca" "$_ck" "$_rel" >> "$entries_tsv"
   else
-    collect_dir_files "$_ca" "$_ck" "$_dp" 0
+    _crc=0
+    collect_dir_files "$_ca" "$_ck" "$_dp" 0 || _crc=$?
+    if [ "$_crc" -ne 0 ]; then exit "$_crc"; fi
   fi
 }
 
@@ -292,6 +368,8 @@ discover_for_agent() {
   fi
 }
 
+check_safe_lock_path "$lockfile"
+
 if [ "$agent" = "all" ]; then
   for _a in antigravity claude claude-fcc codex cursor opencode agents; do
     discover_for_agent "$_a"
@@ -304,14 +382,11 @@ fi
 LC_ALL=C sort -u -t '	' -k1,1 "$entries_tsv" > "$work/entries_sorted.tsv"
 mv "$work/entries_sorted.tsv" "$entries_tsv"
 
-# Parse an existing lockfile JSON into TSV (id, agent, kind, relPath, sha256, sizeBytes)
 parse_lockfile_tsv() {
   _pl_file=$1
   _pl_out=$2
   awk '
-    {
-      txt = txt $0 "\n"
-    }
+    { txt = txt $0 "\n" }
     END {
       n = length(txt)
       in_str = 0; esc = 0; cur = ""; expect_k = 0; last_k = ""
@@ -331,9 +406,7 @@ parse_lockfile_tsv() {
               else if (last_k == "relPath") e_rp = cur
               else if (last_k == "sha256") e_sh = cur
             }
-          } else {
-            cur = cur c
-          }
+          } else { cur = cur c }
           continue
         }
         if (c == "\"") { in_str = 1; cur = ""; esc = 0; continue }
@@ -358,11 +431,9 @@ parse_lockfile_tsv() {
             entry_depth = 0
           }
           depth--
-        } else if (c == ",") {
-          expect_k = 1
-        } else if (c == ":") {
-          expect_k = 0
-        } else if (entry_depth > 0 && depth == entry_depth && last_k == "sizeBytes" && c ~ /[0-9]/) {
+        } else if (c == ",") { expect_k = 1 }
+        else if (c == ":") { expect_k = 0 }
+        else if (entry_depth > 0 && depth == entry_depth && last_k == "sizeBytes" && c ~ /[0-9]/) {
           e_sz = e_sz c
         }
       }
@@ -374,6 +445,8 @@ write_lockfile_json() {
   _wl_tsv=$1
   _wl_dest=$2
   _wl_tmp="$work/lock.new.json"
+
+  check_safe_lock_path "$_wl_dest"
 
   DB_VER="$DOBERMAN_VERSION" \
   DB_SCOPE="$lock_scope" \
@@ -435,27 +508,64 @@ write_lockfile_json() {
 
   _ldir=$(dirname -- "$_wl_dest")
   mkdir -p -- "$_ldir"
-  _stage="$_ldir/.$(basename -- "$_wl_dest").tmp.$$"
-  cp "$_wl_tmp" "$_stage"
-  if [ "$lock_scope" = "user" ]; then
-    chmod 600 "$_stage" 2>/dev/null || true
+  _lbase=$(basename -- "$_wl_dest")
+  _tries=0
+  _stage=""
+  while [ "$_tries" -lt 20 ]; do
+    _tries=$((_tries + 1))
+    _rand=$(od -An -tx1 -N 8 /dev/urandom 2>/dev/null | tr -d ' \t\r\n')
+    [ -n "$_rand" ] || _rand="$$.$_tries"
+    _cand="$_ldir/.${_lbase}.tmp.${_rand}"
+    if ( set -C; umask 077; : > "$_cand" ) 2>/dev/null; then
+      _stage=$_cand
+      break
+    fi
+  done
+  if [ -z "$_stage" ]; then
+    echo "Error: failed to create exclusive staging lockfile." >&2
+    exit 6
   fi
-  mv "$_stage" "$_wl_dest"
+  active_stage=$_stage
+  cat < "$_wl_tmp" > "$_stage"
+  chmod 600 "$_stage" 2>/dev/null || true
+  if [ -L "$_wl_dest" ]; then
+    rm -f -- "$_stage"
+    active_stage=""
+    echo "Error: lockfile became a symlink before replace: $_wl_dest" >&2
+    exit 6
+  fi
+  mv -f -- "$_stage" "$_wl_dest"
+  active_stage=""
 }
 
 run_security_gate() {
   if [ ! -s "$scan_targets" ]; then
     return 0
   fi
+  _nonce=$(od -An -tx1 -N 16 /dev/urandom 2>/dev/null | tr -d ' \t\r\n')
+  if [ "${#_nonce}" -ne 32 ]; then
+    echo "Error: failed to generate internal manifest nonce." >&2
+    exit 3
+  fi
+  _mf="$work/internal-manifest.tsv"
+  (
+    set -C
+    umask 077
+    {
+      printf '# DOBERMAN-INTERNAL %s\n' "$_nonce"
+      printf 'MODE\tlock\n'
+      printf 'BASE\t%s\n' "$base_root"
+      printf 'EMIT_TSV\t%s\n' "$work/gate-findings.tsv"
+      awk -F'\t' '{ printf "TARGET\t%s\n", $0 }' < "$scan_targets"
+    } > "$_mf"
+  )
+  chmod 600 "$_mf" 2>/dev/null || true
+
   _scan_rc=0
-  DOBERMAN_MODE="lock" \
-  DOBERMAN_BASE_ROOT="$base_root" \
-  DOBERMAN_MULTI_FILE="$scan_targets" \
-  DOBERMAN_EMIT_TSV="$work/gate-findings.tsv" \
-  sh "$scan_sh" --fail-on high > "$work/gate.out" 2>&1 || _scan_rc=$?
+  sh "$scan_sh" --internal-manifest "$_mf" --internal-token "$_nonce" --fail-on high > "$work/gate.out" 2>&1 || _scan_rc=$?
   if [ "$_scan_rc" -ne 0 ] && [ "$allow_findings" -ne 1 ]; then
     if [ "$emit_json" -eq 1 ]; then
-      printf '{"schemaVersion":"1.0.0","tool":{"name":"doberman","version":"%s"},"ok":false,"action":"%s","passed":false,"reason":"security_findings_blocked"}\n' \
+      printf '{"schemaVersion":"1.0.0","tool":{"name":"doberman","version":"%s"},"ok":false,"action":"%s","passed":false,"exitCode":1,"reason":"security_findings_blocked"}\n' \
         "$DOBERMAN_VERSION" "$action"
     else
       echo "Error: refusing to $action lockfile due to critical/high security findings (pass --allow-findings to override)." >&2
@@ -519,7 +629,7 @@ if [ "$action" = "verify" ]; then
   entry_cnt=$(wc -l < "$entries_tsv" | tr -d ' \t\r\n')
   if [ "${drift_cnt:-0}" -eq 0 ]; then
     if [ "$emit_json" -eq 1 ]; then
-      printf '{"schemaVersion":"1.0.0","tool":{"name":"doberman","version":"%s"},"ok":true,"action":"verify","passed":true,"lockfile":"%s","entryCount":%d,"driftCount":0,"drift":[]}\n' \
+      printf '{"schemaVersion":"1.0.0","tool":{"name":"doberman","version":"%s"},"ok":true,"action":"verify","passed":true,"exitCode":0,"lockfile":"%s","entryCount":%d,"driftCount":0,"drift":[]}\n' \
         "$DOBERMAN_VERSION" "$(printf '%s' "$lockfile" | sed 's/\\/\\\\/g; s/"/\\"/g')" "${entry_cnt:-0}"
     else
       printf 'Doberman v%s — Lockfile Verify: INTACT (%d entries verified)\n' "$DOBERMAN_VERSION" "${entry_cnt:-0}"
@@ -539,7 +649,7 @@ if [ "$action" = "verify" ]; then
           return out
         }
         BEGIN {
-          printf "{\"schemaVersion\":\"1.0.0\",\"tool\":{\"name\":\"doberman\",\"version\":\"%s\"},\"ok\":true,\"action\":\"verify\",\"passed\":false,\"lockfile\":\"%s\",\"entryCount\":%d,\"driftCount\":%d,\"drift\":[",
+          printf "{\"schemaVersion\":\"1.0.0\",\"tool\":{\"name\":\"doberman\",\"version\":\"%s\"},\"ok\":true,\"action\":\"verify\",\"passed\":false,\"exitCode\":1,\"lockfile\":\"%s\",\"entryCount\":%d,\"driftCount\":%d,\"drift\":[",
             jesc(ENVIRON["DB_VER"]), jesc(ENVIRON["DB_LF"]), ENVIRON["DB_EC"]+0, ENVIRON["DB_DC"]+0
           df = ENVIRON["DB_DIFF"]; i = 0
           while ((getline line < df) > 0) {
@@ -580,7 +690,7 @@ write_lockfile_json "$entries_tsv" "$lockfile"
 entry_cnt=$(wc -l < "$entries_tsv" | tr -d ' \t\r\n')
 
 if [ "$emit_json" -eq 1 ]; then
-  printf '{"schemaVersion":"1.0.0","tool":{"name":"doberman","version":"%s"},"ok":true,"action":"%s","passed":true,"lockfile":"%s","entryCount":%d,"added":%d,"modified":%d,"removed":%d}\n' \
+  printf '{"schemaVersion":"1.0.0","tool":{"name":"doberman","version":"%s"},"ok":true,"action":"%s","passed":true,"exitCode":0,"lockfile":"%s","entryCount":%d,"added":%d,"modified":%d,"removed":%d}\n' \
     "$DOBERMAN_VERSION" "$action" "$(printf '%s' "$lockfile" | sed 's/\\/\\\\/g; s/"/\\"/g')" "${entry_cnt:-0}" "$added_cnt" "$mod_cnt" "$rem_cnt"
 else
   if [ "$action" = "update" ]; then

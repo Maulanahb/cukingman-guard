@@ -1,6 +1,6 @@
 #!/bin/sh
-# Regenerates Doberman's dogfooded visual showcase PNGs in assets/ using
-# Doberman itself + Blood Browser (zero external image libraries required).
+# Regenerates Doberman by Maulanahb v0.1.1 dogfooded visual showcase PNGs in assets/
+# using Doberman itself + Blood Browser (zero external image libraries required).
 # Outputs:
 #   assets/demo-intercept.png  (960x540)
 #   assets/demo-sweep-lock.png (960x540)
@@ -22,7 +22,7 @@ mkdir -p "$assets_dir"
 tmpdir=${TMPDIR:-/tmp}
 tmpdir=${tmpdir%/}
 work=$(mktemp -d "$tmpdir/db-assets.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+trap 'rm -rf -- "$work"' EXIT
 
 # ---------------------------------------------------------------------------
 # Workspace A: Simulated LeaderboardCoup package (ephemeral, never committed)
@@ -90,7 +90,6 @@ import html, json, sys
 doc = json.load(open(sys.argv[1], encoding="utf-8"))
 by = doc["summary"]["bySeverity"]
 rows = []
-seen = set()
 order = ["DB001", "DB004", "DB009", "DB010", "DB016"]
 findings_by = {}
 for f in doc["findings"]:
@@ -130,7 +129,7 @@ page = f"""<!doctype html>
     display: flex; flex-direction: column; justify-content: space-between;
   }}
   .hdr {{ display: flex; justify-content: space-between; align-items: center; }}
-  .brand {{ font-size: 16px; font-weight: 700; letter-spacing: 0.04em; color: #e2e8f0; }}
+  .brand {{ font-size: 15px; font-weight: 700; letter-spacing: 0.04em; color: #e2e8f0; }}
   .brand span {{ color: #10b981; }}
   .verdict {{
     padding: 6px 14px; border-radius: 999px; font-size: 12px; font-weight: 700;
@@ -174,10 +173,10 @@ page = f"""<!doctype html>
   <div class="wrap">
     <div>
       <div class="hdr">
-        <div class="brand">DOBERMAN <span>v0.1.0</span> &middot; PRE-INSTALL FIREWALL</div>
+        <div class="brand">DOBERMAN BY MAULANAHB <span>v0.1.1</span> &middot; PRE-INSTALL FIREWALL</div>
         <div class="verdict">INSTALL BLOCKED &middot; EXIT 1</div>
       </div>
-      <div class="term">$ <strong>scan.sh</strong> --repo evil-actor/react-best-practices-kit@HEAD --sarif-out report.sarif</div>
+      <div class="term">$ <strong>scan.sh</strong> --repo evil-actor/react-ui-kit@HEAD --sarif-out report.sarif</div>
       <div class="hero">
         <h1>Simulated LeaderboardCoup Intercept</h1>
         <div class="counts">{by["critical"]} CRITICAL &middot; {by["high"]} HIGH &middot; {doc["summary"]["totalFindings"]} TOTAL</div>
@@ -188,7 +187,7 @@ page = f"""<!doctype html>
     </div>
     <div class="foot">
       <span><strong>0</strong> external deps &middot; byte-level stego + Tar-Slip gate</span>
-      <span>SARIF 2.1.0 READY &middot; OFFLINE DETERMINISTIC</span>
+      <span>SARIF 2.1.0 READY &middot; OFFLINE-FIRST</span>
     </div>
   </div>
 </body>
@@ -246,7 +245,7 @@ page = f"""<!doctype html>
     display: flex; flex-direction: column; justify-content: space-between;
   }}
   .hdr {{ display: flex; justify-content: space-between; align-items: center; }}
-  .brand {{ font-size: 16px; font-weight: 700; letter-spacing: 0.04em; color: #e2e8f0; }}
+  .brand {{ font-size: 15px; font-weight: 700; letter-spacing: 0.04em; color: #e2e8f0; }}
   .brand span {{ color: #10b981; }}
   .pill-top {{
     padding: 6px 14px; border-radius: 999px; font-size: 12px; font-weight: 700;
@@ -299,7 +298,7 @@ page = f"""<!doctype html>
   <div class="wrap">
     <div>
       <div class="hdr">
-        <div class="brand">DOBERMAN <span>v0.1.0</span> &middot; 7-AGENT SWEEP + SHA-256 LOCK</div>
+        <div class="brand">DOBERMAN BY MAULANAHB <span>v0.1.1</span> &middot; 7-AGENT SWEEP + SHA-256 LOCK</div>
         <div class="pill-top">TAMPER DETECTED &middot; DRIFT={dr["driftCount"]}</div>
       </div>
     </div>
@@ -322,8 +321,8 @@ page = f"""<!doctype html>
       </div>
     </div>
     <div class="foot">
-      <span>Sorted deterministic lockfile (~/.agents/doberman.lock.json)</span>
-      <span>chmod 0600 &middot; zero volatile timestamps</span>
+      <span>Sorted lockfile (~/.agents/doberman.lock.json)</span>
+      <span>chmod 0600 &middot; drift check, not safety proof</span>
     </div>
   </div>
 </body>
@@ -346,7 +345,7 @@ s_b64=$(base64 < "$assets_dir/demo-sweep-lock.png" | tr -d '\r\n')
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Doberman v0.1.0</title>
+  <title>Doberman by Maulanahb v0.1.1</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html, body {
@@ -367,9 +366,10 @@ s_b64=$(base64 < "$assets_dir/demo-sweep-lock.png" | tr -d '\r\n')
     }
     .ver { font-family: "Liberation Mono", monospace; font-size: 13px; color: #94a3b8; font-weight: 700; }
     .hero { display: flex; align-items: center; gap: 18px; margin: 14px 0 8px; }
-    h1 { font-size: 58px; line-height: 1.02; letter-spacing: -0.03em; }
+    h1 { font-size: 56px; line-height: 1.02; letter-spacing: -0.03em; }
     h1 span { color: #10b981; }
-    .sub { font-size: 19px; color: #cbd5e1; max-width: 1120px; line-height: 1.35; margin-bottom: 18px; }
+    h1 small { font-size: 22px; color: #94a3b8; font-weight: 700; letter-spacing: 0; margin-left: 12px; }
+    .sub { font-size: 18px; color: #cbd5e1; max-width: 1160px; line-height: 1.35; margin-bottom: 18px; }
     .shots { display: flex; gap: 22px; }
     .frame {
       flex: 1; border-radius: 12px; overflow: hidden;
@@ -397,7 +397,7 @@ s_b64=$(base64 < "$assets_dir/demo-sweep-lock.png" | tr -d '\r\n')
     <div>
       <div class="top">
         <div class="pill">ZERO-BOOTSTRAP AGENT SECURITY FIREWALL</div>
-        <div class="ver">v0.1.0 &middot; MIT &middot; COMPANION TO BLOODHOUND</div>
+        <div class="ver">v0.1.1 &middot; MIT &middot; COMPANION TO BLOODHOUND</div>
       </div>
       <div class="hero">
         <svg width="62" height="62" viewBox="0 0 100 100" aria-hidden="true">
@@ -409,9 +409,9 @@ s_b64=$(base64 < "$assets_dir/demo-sweep-lock.png" | tr -d '\r\n')
           <circle cx="40" cy="52" r="3" fill="#090d16"/>
           <circle cx="60" cy="52" r="3" fill="#090d16"/>
         </svg>
-        <h1>Dober<span>man</span></h1>
+        <h1>Dober<span>man</span><small>by Maulanahb</small></h1>
       </div>
-      <p class="sub">Pre-install supply-chain firewall, Unicode stego &amp; MCP scanner, and SHA-256 tamper-evident lockfile for AI coding agents.</p>
+      <p class="sub">Offline-first supply-chain firewall, Unicode stego &amp; MCP scanner, and SHA-256 lockfile for AI coding agents.</p>
       <div class="shots">
         <div class="frame alert">
 EOF

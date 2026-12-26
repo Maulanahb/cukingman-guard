@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   unix:
     name: Unix (${{ matrix.os }})
@@ -14,7 +17,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Ensure shellcheck is available (Linux)
         if: runner.os == 'Linux'
@@ -25,9 +28,13 @@ jobs:
       - name: ShellCheck POSIX sh scripts (Linux)
         if: runner.os == 'Linux'
         run: |
-          shellcheck -s sh install.sh skills/doberman/scripts/*.sh bench/gen-assets.sh tests/run-tests.sh
+          shellcheck -s sh install.sh skills/doberman/scripts/*.sh bench/gen-assets.sh bench/gen-checksums.sh tests/run-tests.sh
 
-      - name: PowerShell AST syntax check (Linux)
+      - name: Verify release SHA256SUMS (Linux)
+        if: runner.os == 'Linux'
+        run: sha256sum -c SHA256SUMS
+
+      - name: PowerShell AST syntax check & PSScriptAnalyzer (Linux)
         if: runner.os == 'Linux'
         shell: pwsh
         run: |
@@ -46,6 +53,22 @@ jobs:
             }
           }
           if ($hadErrors) { exit 1 }
+
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
+            Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force -Repository PSGallery
+          }
+          Import-Module PSScriptAnalyzer
+          # Exclude PSAvoidUsingWriteHost (CLI report UI writes directly to host)
+          $scriptFiles = @("install.ps1") + (Get-ChildItem -Path "skills/doberman/scripts/*.ps1" | ForEach-Object { $_.FullName })
+          $findings = @()
+          foreach ($sf in $scriptFiles) {
+            $findings += Invoke-ScriptAnalyzer -Path $sf -Severity Error,Warning -ExcludeRule PSAvoidUsingWriteHost
+          }
+          if ($findings.Count -gt 0) {
+            $findings | Format-Table -AutoSize
+            exit 1
+          }
+          Write-Host "PSScriptAnalyzer OK: $($scriptFiles.Count) scripts"
 
       - name: Validate manifests, SKILL.md spec, version consistency, and relative links (Linux)
         if: runner.os == 'Linux'
@@ -90,6 +113,7 @@ jobs:
           md_files = [
               root / "README.md",
               root / "CHANGELOG.md",
+              root / "SECURITY.md",
               root / "skills/doberman/SKILL.md",
               *(root / "skills/doberman/references").glob("*.md"),
           ]
@@ -110,7 +134,7 @@ jobs:
       - name: Dogfood self-scan (strict, fail-on low)
         run: sh skills/doberman/scripts/scan.sh . --strict --sarif-out /tmp/self.sarif --fail-on low
 
-      - name: Run 20-scenario offline Unix regression suite
+      - name: Run offline Unix regression & parity suite
         run: sh tests/run-tests.sh
 
   windows:
@@ -118,7 +142,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Dogfood self-scan (Windows PowerShell 5.1)
         shell: powershell
@@ -128,10 +152,10 @@ jobs:
         shell: pwsh
         run: .\skills\doberman\scripts\scan.ps1 -Path . -Strict -FailOn low -SarifOut "$env:TEMP\self-pwsh.sarif"
 
-      - name: Run 14-scenario PowerShell test suite (Windows PowerShell 5.1)
+      - name: Run PowerShell test suite (Windows PowerShell 5.1)
         shell: powershell
         run: .\tests\run-tests.ps1
 
-      - name: Run 14-scenario PowerShell test suite (PowerShell 7+)
+      - name: Run PowerShell test suite (PowerShell 7+)
         shell: pwsh
         run: .\tests\run-tests.ps1

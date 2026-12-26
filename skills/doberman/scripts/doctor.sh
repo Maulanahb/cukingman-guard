@@ -1,8 +1,8 @@
 #!/bin/sh
-# Doberman v0.1.0 — Zero-dependency readiness & 7-agent discovery inventory (POSIX sh).
+# Doberman by Maulanahb v0.1.1 — Zero-dependency readiness & 7-agent discovery inventory (POSIX sh).
 set -eu
 
-DOBERMAN_VERSION="0.1.0"
+DOBERMAN_VERSION="0.1.1"
 
 usage() {
   cat <<'EOF'
@@ -85,7 +85,20 @@ has_od=$(check_tool od)
 has_tr=$(check_tool tr)
 has_find=$(check_tool find)
 has_tar=$(check_tool tar)
+has_wc=$(check_tool wc)
+has_sort=$(check_tool sort)
+has_grep=$(check_tool grep)
+has_cp=$(check_tool cp)
+has_mv=$(check_tool mv)
+has_rm=$(check_tool rm)
+has_chmod=$(check_tool chmod)
+has_date=$(check_tool date)
+has_mktemp=$(check_tool mktemp)
+has_head=$(check_tool head)
+has_tail=$(check_tool tail)
+has_cut=$(check_tool cut)
 has_curl=$(check_tool curl)
+has_readlink=$(check_tool readlink)
 
 sha_provider="none"
 if command -v sha256sum >/dev/null 2>&1; then sha_provider="sha256sum"
@@ -93,7 +106,9 @@ elif command -v shasum >/dev/null 2>&1; then sha_provider="shasum"
 elif command -v openssl >/dev/null 2>&1; then sha_provider="openssl"
 fi
 
-for _req in "$has_sh" "$has_awk" "$has_sed" "$has_od" "$has_tr" "$has_find" "$has_tar"; do
+for _req in "$has_sh" "$has_awk" "$has_sed" "$has_od" "$has_tr" "$has_find" "$has_tar" \
+            "$has_wc" "$has_sort" "$has_grep" "$has_cp" "$has_mv" "$has_rm" "$has_chmod" \
+            "$has_date" "$has_mktemp" "$has_head" "$has_tail" "$has_cut"; do
   [ "$_req" -eq 1 ] || missing_core=1
 done
 [ "$sha_provider" != "none" ] || missing_core=1
@@ -122,7 +137,7 @@ _tmpdir=${TMPDIR:-/tmp}
 _tmpdir=${_tmpdir%/}
 work=$(mktemp -d "$_tmpdir/doberman-doc.XXXXXX")
 umask "$_old_umask"
-trap 'rm -rf "$work"' EXIT INT TERM HUP
+trap 'rm -rf -- "$work"' EXIT INT TERM HUP
 ag_tsv="$work/agents.tsv"
 : > "$ag_tsv"
 
@@ -185,7 +200,11 @@ if [ "$emit_json" -eq 1 ]; then
   DB_OK="$ok_val" \
   DB_HOME="${home_root:-}" \
   DB_SH="$has_sh" DB_AWK="$has_awk" DB_SED="$has_sed" DB_OD="$has_od" \
-  DB_TR="$has_tr" DB_FIND="$has_find" DB_TAR="$has_tar" DB_CURL="$has_curl" \
+  DB_TR="$has_tr" DB_FIND="$has_find" DB_TAR="$has_tar" DB_WC="$has_wc" \
+  DB_SORT="$has_sort" DB_GREP="$has_grep" DB_CP="$has_cp" DB_MV="$has_mv" \
+  DB_RM="$has_rm" DB_CHMOD="$has_chmod" DB_DATE="$has_date" DB_MKTEMP="$has_mktemp" \
+  DB_HEAD="$has_head" DB_TAIL="$has_tail" DB_CUT="$has_cut" \
+  DB_CURL="$has_curl" DB_READLINK="$has_readlink" \
   DB_SHA="$sha_provider" \
   DB_ULOCK="$user_lock_exists" \
   DB_PLOCK="$proj_lock_exists" \
@@ -217,7 +236,20 @@ if [ "$emit_json" -eq 1 ]; then
       print "    \"tr\": " b(ENVIRON["DB_TR"]) ","
       print "    \"find\": " b(ENVIRON["DB_FIND"]) ","
       print "    \"tar\": " b(ENVIRON["DB_TAR"]) ","
+      print "    \"wc\": " b(ENVIRON["DB_WC"]) ","
+      print "    \"sort\": " b(ENVIRON["DB_SORT"]) ","
+      print "    \"grep\": " b(ENVIRON["DB_GREP"]) ","
+      print "    \"cp\": " b(ENVIRON["DB_CP"]) ","
+      print "    \"mv\": " b(ENVIRON["DB_MV"]) ","
+      print "    \"rm\": " b(ENVIRON["DB_RM"]) ","
+      print "    \"chmod\": " b(ENVIRON["DB_CHMOD"]) ","
+      print "    \"date\": " b(ENVIRON["DB_DATE"]) ","
+      print "    \"mktemp\": " b(ENVIRON["DB_MKTEMP"]) ","
+      print "    \"head\": " b(ENVIRON["DB_HEAD"]) ","
+      print "    \"tail\": " b(ENVIRON["DB_TAIL"]) ","
+      print "    \"cut\": " b(ENVIRON["DB_CUT"]) ","
       print "    \"curl\": " b(ENVIRON["DB_CURL"]) ","
+      print "    \"readlink\": " b(ENVIRON["DB_READLINK"]) ","
       print "    \"sha256Provider\": \"" jesc(ENVIRON["DB_SHA"]) "\""
       print "  },"
       print "  \"lockfiles\": {"
@@ -241,15 +273,13 @@ if [ "$emit_json" -eq 1 ]; then
     }
   '
 else
-  printf 'Doberman v%s — Readiness & Discovery Inventory\n' "$DOBERMAN_VERSION"
+  printf 'Doberman by Maulanahb v%s — Readiness & Discovery Inventory\n' "$DOBERMAN_VERSION"
   printf 'Home Root: %s\n' "${home_root:-<unset>}"
-  printf 'Core Tools: sh=%s awk=%s sed=%s od=%s tr=%s find=%s tar=%s sha256=%s\n' \
-    "$has_sh" "$has_awk" "$has_sed" "$has_od" "$has_tr" "$has_find" "$has_tar" "$sha_provider"
-  if [ "$has_curl" -eq 1 ]; then
-    printf 'Optional:   curl=available (--repo enabled)\n'
-  else
-    printf 'Optional:   curl=missing (offline scan/lock unaffected; --repo unavailable)\n'
-  fi
+  printf 'Core Tools: sh=%s awk=%s sed=%s od=%s tr=%s find=%s tar=%s wc=%s sort=%s grep=%s cp=%s mv=%s rm=%s chmod=%s date=%s mktemp=%s head=%s tail=%s cut=%s sha256=%s\n' \
+    "$has_sh" "$has_awk" "$has_sed" "$has_od" "$has_tr" "$has_find" "$has_tar" \
+    "$has_wc" "$has_sort" "$has_grep" "$has_cp" "$has_mv" "$has_rm" "$has_chmod" \
+    "$has_date" "$has_mktemp" "$has_head" "$has_tail" "$has_cut" "$sha_provider"
+  printf 'Optional:   curl=%s (--repo) readlink=%s (symlink target fallback: ls -ld)\n' "$has_curl" "$has_readlink"
   printf '\nAgents:\n'
   while IFS='	' read -r _an _ap _as _am; do
     if [ "$_ap" = "1" ]; then

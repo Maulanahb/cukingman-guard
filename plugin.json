@@ -1,7 +1,7 @@
 {
   "name": "doberman",
-  "displayName": "Doberman",
-  "version": "0.1.0",
+  "displayName": "Doberman by Maulanahb",
+  "version": "0.1.1",
   "description": "Zero-dependency pre-install security firewall, 7-agent supply-chain scanner, and SHA-256 tamper-evident lockfile for AI coding agent skills and MCP configs (POSIX sh + PowerShell 5.1/7+).",
   "author": {
     "name": "Maulanahb",
@@ -10,7 +10,7 @@
   "homepage": "https://github.com/Maulanahb/doberman",
   "repository": "https://github.com/Maulanahb/doberman",
   "suggestedPrompts": [
-    "Use doberman to scan a local or GitHub agent skill repo before installing it",
+    "Use doberman to scan a local skill, .tar.gz archive, or GitHub skill repo before installing it",
     "Use doberman to sweep all installed coding agent skills and MCP configs for supply-chain risks",
     "Use doberman to initialize and verify a SHA-256 tamper-evident lockfile for my skills and MCP configs"
   ]

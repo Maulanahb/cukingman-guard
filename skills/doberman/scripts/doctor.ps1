@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Doberman v0.1.0 - Zero-dependency readiness & 7-agent discovery inventory (PowerShell 5.1 & pwsh 7+).
+  Doberman by Maulanahb v0.1.1 - Zero-dependency readiness & 7-agent discovery inventory (PowerShell 5.1 & pwsh 7+).
 #>
 [CmdletBinding()]
 param(
@@ -12,7 +12,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$DOBERMAN_VERSION = "0.1.0"
+$DOBERMAN_VERSION = "0.1.1"
 
 if ($Help) {
   Write-Host @"
@@ -44,14 +44,25 @@ try {
   [void]([System.Net.SecurityProtocolType]::Tls12)
 } catch { $hasTls12 = $false }
 
-function Count-Subdirs([string]$rel) {
+$hasIwr = [bool](Get-Command Invoke-WebRequest -ErrorAction SilentlyContinue)
+$hasReparseApi = ([System.IO.FileAttributes].GetEnumNames() -contains "ReparsePoint")
+$hasAtomicCreate = $false
+try {
+  $probePath = Join-Path ([System.IO.Path]::GetTempPath()) ("doberman-probe-" + [Guid]::NewGuid().ToString("N"))
+  $fsP = New-Object System.IO.FileStream($probePath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+  $fsP.Dispose()
+  Remove-Item -LiteralPath $probePath -Force -ErrorAction SilentlyContinue
+  $hasAtomicCreate = $true
+} catch { $hasAtomicCreate = $false }
+
+function Get-SubdirCount([string]$rel) {
   if (-not $effectiveHome) { return 0 }
   $d = Join-Path $effectiveHome ($rel -replace '/', '\')
   if (-not (Test-Path -LiteralPath $d -PathType Container)) { return 0 }
   return @(Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue | Where-Object { $_.PSIsContainer -or (($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) }).Count
 }
 
-function Count-Files([string[]]$rels) {
+function Get-FileCount([string[]]$rels) {
   if (-not $effectiveHome) { return 0 }
   $c = 0
   foreach ($r in $rels) {
@@ -68,37 +79,37 @@ foreach ($ag in @("antigravity", "claude", "claude-fcc", "codex", "cursor", "ope
     switch ($ag) {
       "antigravity" {
         $pres = Test-Path -LiteralPath (Join-Path $effectiveHome ".gemini") -PathType Container
-        $skills = (Count-Subdirs ".gemini/config/skills") + (Count-Subdirs ".gemini/config/plugins")
-        $mcps = Count-Files @(".gemini/antigravity/mcp_config.json", ".gemini/config/mcp_config.json", ".gemini/settings.json")
+        $skills = (Get-SubdirCount ".gemini/config/skills") + (Get-SubdirCount ".gemini/config/plugins")
+        $mcps = Get-FileCount @(".gemini/antigravity/mcp_config.json", ".gemini/config/mcp_config.json", ".gemini/settings.json")
       }
       "claude" {
         $pres = Test-Path -LiteralPath (Join-Path $effectiveHome ".claude") -PathType Container
-        $skills = Count-Subdirs ".claude/skills"
-        $mcps = Count-Files @(".claude.json", ".claude/settings.json", ".claude/settings.local.json", ".claude/mcp.json")
+        $skills = Get-SubdirCount ".claude/skills"
+        $mcps = Get-FileCount @(".claude.json", ".claude/settings.json", ".claude/settings.local.json", ".claude/mcp.json")
       }
       "claude-fcc" {
         $pres = Test-Path -LiteralPath (Join-Path $effectiveHome ".claude-fcc") -PathType Container
-        $skills = Count-Subdirs ".claude-fcc/skills"
-        $mcps = Count-Files @(".claude-fcc.json", ".claude-fcc/settings.json", ".claude-fcc/settings.local.json", ".claude-fcc/mcp.json")
+        $skills = Get-SubdirCount ".claude-fcc/skills"
+        $mcps = Get-FileCount @(".claude-fcc.json", ".claude-fcc/settings.json", ".claude-fcc/settings.local.json", ".claude-fcc/mcp.json")
       }
       "codex" {
         $pres = Test-Path -LiteralPath (Join-Path $effectiveHome ".codex") -PathType Container
-        $skills = Count-Subdirs ".codex/skills"
-        $mcps = Count-Files @(".codex/config.toml")
+        $skills = Get-SubdirCount ".codex/skills"
+        $mcps = Get-FileCount @(".codex/config.toml")
       }
       "cursor" {
         $pres = Test-Path -LiteralPath (Join-Path $effectiveHome ".cursor") -PathType Container
-        $skills = Count-Subdirs ".cursor/skills"
-        $mcps = Count-Files @(".cursor/mcp.json")
+        $skills = Get-SubdirCount ".cursor/skills"
+        $mcps = Get-FileCount @(".cursor/mcp.json")
       }
       "opencode" {
         $pres = Test-Path -LiteralPath (Join-Path $effectiveHome ".config\opencode") -PathType Container
-        $skills = Count-Subdirs ".config/opencode/skills"
-        $mcps = Count-Files @(".config/opencode/opencode.json", ".config/opencode/opencode.jsonc")
+        $skills = Get-SubdirCount ".config/opencode/skills"
+        $mcps = Get-FileCount @(".config/opencode/opencode.json", ".config/opencode/opencode.jsonc")
       }
       "agents" {
         $pres = Test-Path -LiteralPath (Join-Path $effectiveHome ".agents") -PathType Container
-        $skills = Count-Subdirs ".agents/skills"
+        $skills = Get-SubdirCount ".agents/skills"
         $mcps = 0
       }
     }
@@ -120,7 +131,7 @@ if ($Project) {
   $projLockExists = (Test-Path -LiteralPath (Join-Path $pRoot "doberman.lock.json") -PathType Leaf)
 }
 
-$ok = ($hasSha -and $hasTar)
+$ok = ($hasSha -and $hasTar -and $hasReparseApi -and $hasAtomicCreate)
 
 if ($Json) {
   $doc = [ordered]@{
@@ -129,11 +140,14 @@ if ($Json) {
     ok            = $ok
     homeRoot      = $effectiveHome
     tools         = [ordered]@{
-      powershell = $psVer
-      edition    = $psEd
-      sha256     = $hasSha
-      tar        = $hasTar
-      tls12      = $hasTls12
+      powershell       = $psVer
+      edition          = $psEd
+      sha256           = $hasSha
+      tar              = $hasTar
+      tls12            = $hasTls12
+      invokeWebRequest = $hasIwr
+      reparsePointApi  = $hasReparseApi
+      atomicCreate     = $hasAtomicCreate
     }
     lockfiles     = [ordered]@{
       userPresent    = [bool]$userLockExists
@@ -144,9 +158,9 @@ if ($Json) {
   }
   Write-Output ($doc | ConvertTo-Json -Depth 8)
 } else {
-  Write-Host "Doberman v$DOBERMAN_VERSION - Readiness & Discovery Inventory"
+  Write-Host "Doberman by Maulanahb v$DOBERMAN_VERSION - Readiness & Discovery Inventory"
   Write-Host "Home Root: $effectiveHome"
-  Write-Host "Runtime:   PowerShell $psVer ($psEd) | SHA256=$hasSha | tar.exe=$hasTar | TLS1.2=$hasTls12"
+  Write-Host "Runtime:   PowerShell $psVer ($psEd) | SHA256=$hasSha | tar.exe=$hasTar | TLS1.2=$hasTls12 | IWR=$hasIwr | ReparsePoint=$hasReparseApi | AtomicCreate=$hasAtomicCreate"
   Write-Host "`nAgents:"
   foreach ($a in $agents) {
     if ($a.present) {

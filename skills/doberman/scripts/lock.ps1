@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Doberman v0.1.0 - SHA-256 tamper-evident skill & MCP lockfile (PowerShell 5.1 & pwsh 7+).
+  Doberman by Maulanahb v0.1.1 - SHA-256 tamper-evident skill & MCP lockfile (PowerShell 5.1 & pwsh 7+).
 #>
 [CmdletBinding()]
 param(
@@ -19,7 +19,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$DOBERMAN_VERSION = "0.1.0"
+$DOBERMAN_VERSION = "0.1.1"
 $UTF8_NO_BOM = New-Object System.Text.UTF8Encoding($false)
 
 if ($Help) {
@@ -37,6 +37,14 @@ Options:
   -HomeRoot <dir>     Override home directory (or DOBERMAN_HOME_ROOT env)
   -AllowFindings      Permit -Init / -Update even when critical/high findings exist
   -Json               Emit JSON result to stdout
+
+Exit codes:
+  0  Intact / initialized / updated
+  1  Drift detected (-Verify) or blocked by security findings (-Init/-Update)
+  2  CLI argument / validation error
+  3  Lockfile or target directory not found
+  5  Directory depth limit (64) exceeded
+  6  Unsafe path (symlink/junction refused) or hostile filename control character
 "@
   exit 0
 }
@@ -79,6 +87,40 @@ if ($Project) {
   if (-not $Lockfile) { $Lockfile = Join-Path $baseRoot ".agents\doberman.lock.json" }
 }
 
+function Test-ReparsePoint([string]$p) {
+  if (-not (Test-Path -LiteralPath $p)) { return $false }
+  try {
+    $it = Get-Item -LiteralPath $p -Force
+    return (($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+  } catch { return $true }
+}
+
+function Assert-SafeLockPath([string]$lp) {
+  if (Test-ReparsePoint $lp) {
+    [Console]::Error.WriteLine("Error: refusing symlink/junction lockfile path: $lp")
+    exit 6
+  }
+  if (Test-Path -LiteralPath $lp -PathType Container) {
+    [Console]::Error.WriteLine("Error: lockfile path is a directory: $lp")
+    exit 6
+  }
+  $ldir = Split-Path -Parent $lp
+  if ($ldir -and (Test-Path -LiteralPath $ldir) -and (Test-ReparsePoint $ldir)) {
+    [Console]::Error.WriteLine("Error: refusing lockfile inside symlink/junction directory: $ldir")
+    exit 6
+  }
+}
+
+function Assert-CleanFilename([string]$rel) {
+  for ($i = 0; $i -lt $rel.Length; $i++) {
+    $c = [int]$rel[$i]
+    if ($c -lt 32 -or $c -eq 127) {
+      [Console]::Error.WriteLine("Error: refusing lockfile operation on filename with control characters.")
+      exit 6
+    }
+  }
+}
+
 function Get-Sha256Hex([string]$filePath) {
   $sha = [System.Security.Cryptography.SHA256]::Create()
   $fs = [System.IO.File]::OpenRead($filePath)
@@ -93,8 +135,20 @@ function Get-Sha256Hex([string]$filePath) {
   }
 }
 
+function New-HexNonce128 {
+  $buf = New-Object byte[] 16
+  $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+  try { $rng.GetBytes($buf) } finally { $rng.Dispose() }
+  $sb = New-Object System.Text.StringBuilder
+  foreach ($b in $buf) { [void]$sb.Append($b.ToString("x2")) }
+  return $sb.ToString()
+}
+
+Assert-SafeLockPath $Lockfile
+
 $entriesMap = @{}
 $scanTargets = New-Object System.Collections.Generic.List[string]
+$seenCanonical = New-Object "System.Collections.Generic.HashSet[string]" ([System.StringComparer]::OrdinalIgnoreCase)
 $baseNorm = ($baseRoot -replace '\\', '/').TrimEnd('/')
 
 function Add-Entry([string]$ag, [string]$kind, [System.IO.FileSystemInfo]$item) {
@@ -102,6 +156,7 @@ function Add-Entry([string]$ag, [string]$kind, [System.IO.FileSystemInfo]$item) 
   $rel = if ($fullNorm.StartsWith("$baseNorm/", [System.StringComparison]::OrdinalIgnoreCase)) {
     $fullNorm.Substring($baseNorm.Length + 1)
   } else { $item.Name }
+  Assert-CleanFilename $rel
   $id = "$lockScope`:$ag`:$rel"
   if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
     $entriesMap[$id] = [ordered]@{ id = $id; agent = $ag; kind = $kind; relPath = $rel; sha256 = "SYMLINK"; sizeBytes = 0 }
@@ -111,14 +166,17 @@ function Add-Entry([string]$ag, [string]$kind, [System.IO.FileSystemInfo]$item) 
   }
 }
 
-function Collect-DirFiles([string]$ag, [string]$kind, [string]$dir, [int]$depth) {
-  if ($depth -gt 64) { return }
+function Get-DirFiles([string]$ag, [string]$kind, [string]$dir, [int]$depth) {
+  if ($depth -gt 64) {
+    [Console]::Error.WriteLine("Error: lockfile traversal exceeded maximum directory depth (64) at $dir.")
+    exit 5
+  }
   foreach ($it in (Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue)) {
     if ($it.Name -eq ".git") { continue }
     if (($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
       Add-Entry $ag $kind $it
     } elseif ($it.PSIsContainer) {
-      Collect-DirFiles $ag $kind $it.FullName ($depth + 1)
+      Get-DirFiles $ag $kind $it.FullName ($depth + 1)
     } else {
       Add-Entry $ag $kind $it
     }
@@ -128,19 +186,23 @@ function Collect-DirFiles([string]$ag, [string]$kind, [string]$dir, [int]$depth)
 function Add-DirTarget([string]$ag, [string]$kind, [string]$relDir) {
   $full = Join-Path $baseRoot ($relDir -replace '/', '\')
   if (-not (Test-Path -LiteralPath $full)) { return }
-  [void]$scanTargets.Add("$ag`t$kind`t$baseRoot`t$full")
+  if (-not $seenCanonical.Add($full)) { return }
+  Assert-CleanFilename $relDir
+  [void]$scanTargets.Add("TARGET`t$ag`t$kind`t$baseRoot`t$full")
   $it = Get-Item -LiteralPath $full -Force
   if (($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
     Add-Entry $ag $kind $it
   } else {
-    Collect-DirFiles $ag $kind $it.FullName 0
+    Get-DirFiles $ag $kind $it.FullName 0
   }
 }
 
 function Add-FileTarget([string]$ag, [string]$kind, [string]$relFile) {
   $full = Join-Path $baseRoot ($relFile -replace '/', '\')
   if (-not (Test-Path -LiteralPath $full)) { return }
-  [void]$scanTargets.Add("$ag`t$kind`t$baseRoot`t$full")
+  if (-not $seenCanonical.Add($full)) { return }
+  Assert-CleanFilename $relFile
+  [void]$scanTargets.Add("TARGET`t$ag`t$kind`t$baseRoot`t$full")
   Add-Entry $ag $kind (Get-Item -LiteralPath $full -Force)
 }
 
@@ -276,6 +338,7 @@ if ($action -eq "verify") {
   $oldArr = @($oldDoc.entries)
   $drift = Compare-Entries $oldArr $entriesMap
   $passed = ($drift.Count -eq 0)
+  $rc = if ($passed) { 0 } else { 1 }
   if ($Json) {
     $res = [ordered]@{
       schemaVersion = "1.0.0"
@@ -283,6 +346,7 @@ if ($action -eq "verify") {
       ok            = $true
       action        = "verify"
       passed        = $passed
+      exitCode      = $rc
       lockfile      = $Lockfile
       entryCount    = $sortedEntries.Count
       driftCount    = $drift.Count
@@ -291,29 +355,37 @@ if ($action -eq "verify") {
     Write-Output ($res | ConvertTo-Json -Depth 12)
   } else {
     if ($passed) {
-      Write-Host "Doberman v$DOBERMAN_VERSION - Lockfile Verify: INTACT ($($sortedEntries.Count) entries verified)"
+      Write-Host "Doberman by Maulanahb v$DOBERMAN_VERSION - Lockfile Verify: INTACT ($($sortedEntries.Count) entries verified)"
     } else {
-      Write-Host "Doberman v$DOBERMAN_VERSION - Lockfile Verify: DRIFT DETECTED ($($drift.Count) issue(s))"
+      Write-Host "Doberman by Maulanahb v$DOBERMAN_VERSION - Lockfile Verify: DRIFT DETECTED ($($drift.Count) issue(s))"
       foreach ($d in $drift) {
         Write-Host ("  [{0,-14}] {1}" -f $d.status, $d.relPath)
       }
     }
   }
-  if ($passed) { exit 0 } else { exit 1 }
+  exit $rc
 }
 
-# Security gate for -Init / -Update
+# Security gate for -Init / -Update via authenticated internal manifest
 if ($scanTargets.Count -gt 0) {
   $work = Join-Path ([System.IO.Path]::GetTempPath()) ("doberman-lock-" + [Guid]::NewGuid().ToString("N"))
   New-Item -ItemType Directory -Path $work -Force | Out-Null
-  $prevMode = $env:DOBERMAN_MODE; $prevBase = $env:DOBERMAN_BASE_ROOT; $prevMulti = $env:DOBERMAN_MULTI_FILE
   try {
-    $mp = Join-Path $work "targets.tsv"
-    [System.IO.File]::WriteAllText($mp, (($scanTargets.ToArray() -join "`n") + "`n"), $UTF8_NO_BOM)
-    $env:DOBERMAN_MODE = "lock"
-    $env:DOBERMAN_BASE_ROOT = $baseRoot
-    $env:DOBERMAN_MULTI_FILE = $mp
-    $gateOut = & $scanPs1 -FailOn high 2>&1
+    $nonce = New-HexNonce128
+    $mp = Join-Path $work "internal-manifest.tsv"
+    $lines = New-Object System.Collections.Generic.List[string]
+    [void]$lines.Add("# DOBERMAN-INTERNAL $nonce")
+    [void]$lines.Add("MODE`tlock")
+    [void]$lines.Add("BASE`t$baseRoot")
+    [void]$lines.Add("EMIT_TSV`t")
+    foreach ($t in $scanTargets) { [void]$lines.Add($t) }
+    $fsM = New-Object System.IO.FileStream($mp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try {
+      $mb = $UTF8_NO_BOM.GetBytes(($lines.ToArray() -join "`n") + "`n")
+      $fsM.Write($mb, 0, $mb.Length)
+    } finally { $fsM.Dispose() }
+
+    $gateOut = & $scanPs1 -InternalManifest $mp -InternalToken $nonce -FailOn high 2>&1 6>&1
     $scanRc = $LASTEXITCODE
     if ($scanRc -gt 1) {
       [Console]::Error.WriteLine("Error: security scan failed with exit code $scanRc.")
@@ -327,6 +399,7 @@ if ($scanTargets.Count -gt 0) {
           ok            = $false
           action        = $action
           passed        = $false
+          exitCode      = 1
           reason        = "security_findings_blocked"
         } | ConvertTo-Json -Depth 6)
       } else {
@@ -336,7 +409,6 @@ if ($scanTargets.Count -gt 0) {
       exit 1
     }
   } finally {
-    $env:DOBERMAN_MODE = $prevMode; $env:DOBERMAN_BASE_ROOT = $prevBase; $env:DOBERMAN_MULTI_FILE = $prevMulti
     if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
   }
 }
@@ -352,6 +424,7 @@ if ($action -eq "update" -and (Test-Path -LiteralPath $Lockfile -PathType Leaf))
   }
 }
 
+Assert-SafeLockPath $Lockfile
 $lockObj = [ordered]@{
   schemaVersion = "1.0.0"
   tool          = [ordered]@{ name = "doberman"; version = $DOBERMAN_VERSION }
@@ -364,9 +437,41 @@ $lockDir = Split-Path -Parent $Lockfile
 if ($lockDir -and -not (Test-Path -LiteralPath $lockDir -PathType Container)) {
   New-Item -ItemType Directory -Path $lockDir -Force | Out-Null
 }
-$stage = Join-Path $lockDir (".{0}.tmp.{1}" -f [System.IO.Path]::GetFileName($Lockfile), $PID)
-[System.IO.File]::WriteAllText($stage, ($lockObj | ConvertTo-Json -Depth 12), $UTF8_NO_BOM)
-Move-Item -LiteralPath $stage -Destination $Lockfile -Force
+$stage = ""
+for ($try = 0; $try -lt 20; $try++) {
+  $rand = [Guid]::NewGuid().ToString("N").Substring(0, 16)
+  $cand = Join-Path $lockDir (".{0}.tmp.{1}" -f [System.IO.Path]::GetFileName($Lockfile), $rand)
+  try {
+    $fs = New-Object System.IO.FileStream($cand, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try {
+      $bytes = $UTF8_NO_BOM.GetBytes(($lockObj | ConvertTo-Json -Depth 12))
+      $fs.Write($bytes, 0, $bytes.Length)
+      $fs.Flush()
+    } finally { $fs.Dispose() }
+    $stage = $cand
+    break
+  } catch [System.IO.IOException] { continue }
+}
+if (-not $stage) {
+  [Console]::Error.WriteLine("Error: failed to create exclusive staging lockfile.")
+  exit 6
+}
+try {
+  if (Test-ReparsePoint $Lockfile) {
+    Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue
+    [Console]::Error.WriteLine("Error: lockfile became a symlink/junction before replace: $Lockfile")
+    exit 6
+  }
+  if (Test-Path -LiteralPath $Lockfile -PathType Leaf) {
+    [System.IO.File]::Replace($stage, $Lockfile, [NullString]::Value)
+  } else {
+    [System.IO.File]::Move($stage, $Lockfile)
+  }
+} catch {
+  Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue
+  [Console]::Error.WriteLine("Error: failed to finalize lockfile: $($_.Exception.Message)")
+  exit 6
+}
 
 if ($Json) {
   Write-Output ([ordered]@{
@@ -375,6 +480,7 @@ if ($Json) {
     ok            = $true
     action        = $action
     passed        = $true
+    exitCode      = 0
     lockfile      = $Lockfile
     entryCount    = $sortedEntries.Count
     added         = $added
@@ -383,9 +489,9 @@ if ($Json) {
   } | ConvertTo-Json -Depth 6)
 } else {
   if ($action -eq "update") {
-    Write-Host "Doberman v$DOBERMAN_VERSION - Lockfile Updated: $Lockfile ($($sortedEntries.Count) entries; +$added added, ~$modified modified, -$removed removed)"
+    Write-Host "Doberman by Maulanahb v$DOBERMAN_VERSION - Lockfile Updated: $Lockfile ($($sortedEntries.Count) entries; +$added added, ~$modified modified, -$removed removed)"
   } else {
-    Write-Host "Doberman v$DOBERMAN_VERSION - Lockfile Initialized: $Lockfile ($($sortedEntries.Count) entries)"
+    Write-Host "Doberman by Maulanahb v$DOBERMAN_VERSION - Lockfile Initialized: $Lockfile ($($sortedEntries.Count) entries)"
   }
 }
 exit 0

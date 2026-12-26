@@ -1,6 +1,6 @@
 {
   "name": "doberman",
-  "description": "Doberman: zero-dependency pre-install security firewall, 7-agent supply-chain scanner, and SHA-256 tamper-evident lockfile for AI coding agent skills and MCP configs.",
+  "description": "Doberman by Maulanahb: zero-dependency pre-install security firewall, 7-agent supply-chain scanner, and SHA-256 tamper-evident lockfile for AI coding agent skills and MCP configs.",
   "owner": {
     "name": "Maulanahb",
     "url": "https://github.com/Maulanahb"
@@ -10,7 +10,7 @@
       "name": "doberman",
       "source": "./",
       "description": "Zero-dependency security firewall (POSIX sh + PowerShell 5.1/7+) guarding AI coding agent skills and MCP configurations.",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "skills": [
         "./skills/doberman"
       ]
