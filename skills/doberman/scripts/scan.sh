@@ -372,6 +372,7 @@ _tmpdir=${TMPDIR:-/tmp}
 _tmpdir=${_tmpdir%/}
 work=$(mktemp -d "$_tmpdir/doberman.XXXXXX")
 umask "$_old_umask"
+# shellcheck disable=SC2329
 cleanup_all() {
   if [ -n "$active_stage" ] && [ -e "$active_stage" ]; then
     rm -f -- "$active_stage"
@@ -1448,6 +1449,8 @@ scan_text_rules() {
   _st_is_doc_cat=${10:-0}
   _st_is_text=${11:-0}
 
+  # Replace NUL bytes with spaces before awk so BSD awk (macOS) never truncates polyglot lines
+  LC_ALL=C tr '\000' ' ' < "$_st_abs" | \
   DB_REL="$_st_rel" \
   DB_BASE="${_st_rel##*/}" \
   DB_IS_MD="$_st_is_md" \
@@ -2284,7 +2287,7 @@ scan_text_rules() {
         }
       }
     }
-  ' < "$_st_abs" > "$work/text.tsv"
+  ' > "$work/text.tsv"
 
   while IFS='	' read -r _tr _ts _tsc _tl _tm _tsn; do
     [ -n "$_tr" ] || continue
@@ -2301,7 +2304,7 @@ record_manifest_version() {
     plugin.json|.claude-plugin/plugin.json|.claude-plugin/marketplace.json)
       _ver=$(awk '/"version"[[:space:]]*:/{ sub(/.*"version"[[:space:]]*:[[:space:]]*"/, ""); sub(/".*/, ""); print; exit }' < "$_mv_abs")
       _grp="." ;;
-    */plugin.json|*/.claude-plugin/plugin.json|*/.claude-plugin/marketplace.json)
+    */plugin.json|*/.claude-plugin/marketplace.json)
       _ver=$(awk '/"version"[[:space:]]*:/{ sub(/.*"version"[[:space:]]*:[[:space:]]*"/, ""); sub(/".*/, ""); print; exit }' < "$_mv_abs")
       _grp=${_mv_rel%/*}
       case "$_grp" in */.claude-plugin) _grp=${_grp%/.claude-plugin} ;; .claude-plugin) _grp="." ;; esac ;;
@@ -2494,7 +2497,7 @@ scan_single_file() {
 
   # General text classification: config/env/web/doc files, Dockerfiles, Makefiles, extensionless, and polyglot mismatches
   case "$_low_base" in
-    *.txt|*.yaml|*.yml|*.env|.env|.env.*|*.ini|*.cfg|*.conf|*.toml|*.json|*.jsonc|*.html|*.htm|*.xml|*.svg|*.css|*.csv|dockerfile|dockerfile.*|makefile|gnumakefile|justfile)
+    *.txt|*.yaml|*.yml|*.env|.env.*|*.ini|*.cfg|*.conf|*.toml|*.json|*.jsonc|*.html|*.htm|*.xml|*.svg|*.css|*.csv|dockerfile|dockerfile.*|makefile|gnumakefile|justfile)
       _is_text=1 ;;
   esac
   if [ -z "$_ext" ] || [ "$last_is_exec_deceptive" -eq 1 ]; then

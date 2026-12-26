@@ -54,7 +54,7 @@ PY
   then
     ok "$_name"
   else
-    fail "$_name" "missing rule=$rule sev=$sev in $_json"
+    fail "$_name" "missing rule=$_rule sev=$_sev in $_json"
   fi
 }
 
@@ -550,6 +550,7 @@ then ok "S18 DB000 operational JSON + SARIF"; else fail "S18 DB000" "invalid out
 # ---------------------------------------------------------------------------
 rc19=0
 sh "$scan_sh" "$s13" --sarif-out "$work/s19.sarif" >/dev/null 2>&1 || rc19=$?
+assert_eq "S19 sarif scan exit 1" "$rc19" "1"
 if python3 - "$work/s19.sarif" <<'PY'
 import json, sys
 s = json.load(open(sys.argv[1], encoding="utf-8"))

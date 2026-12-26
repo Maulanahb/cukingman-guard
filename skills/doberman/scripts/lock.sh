@@ -209,6 +209,7 @@ _tmpdir=${TMPDIR:-/tmp}
 _tmpdir=${_tmpdir%/}
 work=$(mktemp -d "$_tmpdir/doberman-lock.XXXXXX")
 umask "$_old_umask"
+# shellcheck disable=SC2329
 cleanup_lock() {
   if [ -n "$active_stage" ] && [ -e "$active_stage" ]; then
     rm -f -- "$active_stage"
