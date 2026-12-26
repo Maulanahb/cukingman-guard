@@ -12,7 +12,7 @@ Do **not** open a public GitHub issue for security vulnerabilities, bypasses, or
 
 Please report vulnerabilities privately via GitHub Security Advisories on this repository:
 
-https://github.com/Maulanahb/doberman/security/advisories/new
+https://github.com/Maulanahb/cukingman-guard/security/advisories/new
 
 Include in your report:
 

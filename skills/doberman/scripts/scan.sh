@@ -973,7 +973,7 @@ emit_sarif_file() {
       print "        \"driver\": {"
       print "          \"name\": \"Doberman\","
       printf "          \"version\": \"%s\",\n", jesc(ENVIRON["DB_VER"])
-      print "          \"informationUri\": \"https://github.com/Maulanahb/doberman\","
+      print "          \"informationUri\": \"https://github.com/Maulanahb/cukingman-guard\","
       if (rc == 0) {
         print "          \"rules\": []"
       } else {
@@ -993,7 +993,7 @@ emit_sarif_file() {
           print "              \"defaultConfiguration\": {"
           printf "                \"level\": \"%s\"\n", lvl
           print "              },"
-          print "              \"helpUri\": \"https://github.com/Maulanahb/doberman#rule-catalog\","
+          print "              \"helpUri\": \"https://github.com/Maulanahb/cukingman-guard#rule-catalog\","
           print "              \"properties\": {"
           print "                \"tags\": [\"security\", \"supply-chain\", \"agent-skill\"],"
           printf "                \"security-severity\": \"%s\"\n", sc

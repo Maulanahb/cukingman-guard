@@ -1,5 +1,7 @@
 # Doberman by Maulanahb
 
+[![CI](https://github.com/Maulanahb/cukingman-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/Maulanahb/cukingman-guard/actions/workflows/ci.yml)
+
 **Zero-dependency pre-install security firewall, 7-agent supply-chain scanner, and SHA-256 tamper-evident lockfile for AI coding agent skills & MCP configs (`POSIX sh` + `PowerShell 5.1/7+`).**
 
 Companion to [Maulanahb/bloodhound](https://github.com/Maulanahb/bloodhound). Built for zero-bootstrap trust: if installing your supply-chain scanner pulls dozens of transitive npm or PyPI packages, you already widened the attack surface you are trying to lock down.
@@ -28,8 +30,8 @@ Companion to [Maulanahb/bloodhound](https://github.com/Maulanahb/bloodhound). Bu
 Clone the pinned release tag `v0.1.1`, verify checksums, and inspect before installing:
 
 ```sh
-git clone --branch v0.1.1 --depth 1 https://github.com/Maulanahb/doberman.git
-cd doberman
+git clone --branch v0.1.1 --depth 1 https://github.com/Maulanahb/cukingman-guard.git
+cd cukingman-guard
 sha256sum -c SHA256SUMS
 sh skills/doberman/scripts/doctor.sh
 sh install.sh --target all
@@ -38,8 +40,8 @@ sh install.sh --target all
 Windows (PowerShell 5.1 or `pwsh` 7+; if script execution is restricted, run with `powershell -NoProfile -ExecutionPolicy Bypass -File ...`):
 
 ```powershell
-git clone --branch v0.1.1 --depth 1 https://github.com/Maulanahb/doberman.git
-cd doberman
+git clone --branch v0.1.1 --depth 1 https://github.com/Maulanahb/cukingman-guard.git
+cd cukingman-guard
 powershell -NoProfile -ExecutionPolicy Bypass -File .\skills\doberman\scripts\doctor.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Target all
 ```

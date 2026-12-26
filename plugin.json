@@ -7,8 +7,8 @@
     "name": "Maulanahb",
     "url": "https://github.com/Maulanahb"
   },
-  "homepage": "https://github.com/Maulanahb/doberman",
-  "repository": "https://github.com/Maulanahb/doberman",
+  "homepage": "https://github.com/Maulanahb/cukingman-guard",
+  "repository": "https://github.com/Maulanahb/cukingman-guard",
   "suggestedPrompts": [
     "Use doberman to scan a local skill, .tar.gz archive, or GitHub skill repo before installing it",
     "Use doberman to sweep all installed coding agent skills and MCP configs for supply-chain risks",

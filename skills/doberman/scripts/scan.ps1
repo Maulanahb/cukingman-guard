@@ -498,7 +498,7 @@ function ConvertTo-SarifJson([object[]]$findingArr) {
       name                 = $rn
       shortDescription     = [ordered]@{ text = $rd }
       defaultConfiguration = [ordered]@{ level = (Get-SarifLevel $sev) }
-      helpUri              = "https://github.com/Maulanahb/doberman#rule-catalog"
+      helpUri              = "https://github.com/Maulanahb/cukingman-guard#rule-catalog"
       properties           = [ordered]@{
         tags                = @("security", "supply-chain", "agent-skill")
         "security-severity" = (Get-SarifScore $sev)
@@ -515,7 +515,7 @@ function ConvertTo-SarifJson([object[]]$findingArr) {
           driver = [ordered]@{
             name           = "Doberman"
             version        = $DOBERMAN_VERSION
-            informationUri = "https://github.com/Maulanahb/doberman"
+            informationUri = "https://github.com/Maulanahb/cukingman-guard"
             rules          = $rules.ToArray()
           }
         }
