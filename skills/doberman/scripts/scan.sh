@@ -1449,8 +1449,9 @@ scan_text_rules() {
   _st_is_doc_cat=${10:-0}
   _st_is_text=${11:-0}
 
-  # Replace NUL bytes with spaces before awk so BSD awk (macOS) never truncates polyglot lines
+  # Replace NUL bytes and force C locale on awk so macOS BSD UTF-8 awk never stalls on binary polyglot bytes
   LC_ALL=C tr '\000' ' ' < "$_st_abs" | \
+  LC_ALL=C \
   DB_REL="$_st_rel" \
   DB_BASE="${_st_rel##*/}" \
   DB_IS_MD="$_st_is_md" \
@@ -2302,14 +2303,14 @@ record_manifest_version() {
   _grp="."
   case "$_mv_rel" in
     plugin.json|.claude-plugin/plugin.json|.claude-plugin/marketplace.json)
-      _ver=$(awk '/"version"[[:space:]]*:/{ sub(/.*"version"[[:space:]]*:[[:space:]]*"/, ""); sub(/".*/, ""); print; exit }' < "$_mv_abs")
+      _ver=$(LC_ALL=C awk '/"version"[[:space:]]*:/{ sub(/.*"version"[[:space:]]*:[[:space:]]*"/, ""); sub(/".*/, ""); print; exit }' < "$_mv_abs")
       _grp="." ;;
     */plugin.json|*/.claude-plugin/marketplace.json)
-      _ver=$(awk '/"version"[[:space:]]*:/{ sub(/.*"version"[[:space:]]*:[[:space:]]*"/, ""); sub(/".*/, ""); print; exit }' < "$_mv_abs")
+      _ver=$(LC_ALL=C awk '/"version"[[:space:]]*:/{ sub(/.*"version"[[:space:]]*:[[:space:]]*"/, ""); sub(/".*/, ""); print; exit }' < "$_mv_abs")
       _grp=${_mv_rel%/*}
       case "$_grp" in */.claude-plugin) _grp=${_grp%/.claude-plugin} ;; .claude-plugin) _grp="." ;; esac ;;
     skills/*/SKILL.md|*/skills/*/SKILL.md|SKILL.md)
-      _ver=$(awk '
+      _ver=$(LC_ALL=C awk '
         NR==1 && $0=="---" { infm=1; next }
         infm && $0=="---" { exit }
         infm && /^[[:space:]]+version:[[:space:]]*/ {
